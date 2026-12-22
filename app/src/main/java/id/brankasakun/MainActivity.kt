@@ -1565,7 +1565,9 @@ class MainActivity : Activity() {
         menuRow(layout, "export", "Ekspor file", ".brankasbackup") { startExport() }
         menuRow(layout, "globe", "Bagikan", "Drive / Gmail") { shareBackup() }
         menuRow(layout, "import", "Impor / pulihkan", "Dari file backup") { startImport() }
-        layout.addView(footerNote("Membuka backup perlu master password atau recovery key."))
+        menuRow(layout, "import", "Impor akun Excel", "Kolom no, username, password, web/note") { startExcelImport() }
+        menuRow(layout, "export", "Template Excel", "File contoh kosong untuk diisi") { startTemplateSave() }
+        layout.addView(footerNote("Membuka backup perlu master password atau recovery key. Impor Excel masuk ke brankas yang sedang terbuka."))
     }
 
     private fun showSettingTab(layout: LinearLayout) {
@@ -1764,6 +1766,68 @@ class MainActivity : Activity() {
         startActivityForResult(intent, REQUEST_IMPORT)
     }
 
+    /**
+     * Mulai impor akun dari file Excel .xlsx format baru ke brankas
+     * yang sedang terbuka; pemilih file sistem yang dipakai.
+     */
+    private fun startExcelImport() {
+        if (vaultKey == null) return toast("Buka brankas dulu, lalu impor Excel.")
+        suppressAutoLockUntil = System.currentTimeMillis() + 3 * 60 * 1000
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(type, "application/octet-stream", "*/*"))
+        }
+        startActivityForResult(intent, REQUEST_IMPORT_EXCEL)
+    }
+
+    /**
+     * Simpan template Excel kosong format baru ke lokasi pilihan
+     * pengguna lewat pemilih file sistem.
+     */
+    private fun startTemplateSave() {
+        suppressAutoLockUntil = System.currentTimeMillis() + 3 * 60 * 1000
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            putExtra(Intent.EXTRA_TITLE, "template-akun-brankas.xlsx")
+        }
+        startActivityForResult(intent, REQUEST_TEMPLATE_EXCEL)
+    }
+
+    /**
+     * Tampilkan pratinjau hasil baca Excel dan minta konfirmasi
+     * sebelum akun benar-benar dimasukkan ke vault.
+     *
+     * @param result hasil parse Excel beserta hitungan baris dilewati.
+     */
+    private fun confirmExcelImport(result: ExcelImportResult) {
+        if (result.accounts.isEmpty()) {
+            infoDialog(
+                "Tidak ada akun masuk",
+                "Tidak ditemukan baris akun yang valid. ${result.skippedEmpty} baris kosong/rusak dan ${result.skippedDuplicate} duplikat dilewati."
+            )
+            return
+        }
+        dialogBuilder()
+            .setTitle("Impor akun Excel?")
+            .setMessage(
+                "${result.accounts.size} akun siap masuk ke brankas ini.\n" +
+                    "${result.skippedEmpty} baris kosong/rusak dilewati, " +
+                    "${result.skippedDuplicate} duplikat dilewati.\n\n" +
+                    "Akun yang sudah ada tidak diubah."
+            )
+            .setNegativeButton("Batal", null)
+            .setPositiveButton("Impor") { _, _ ->
+                accounts.addAll(result.accounts)
+                saveAccounts {
+                    toast("${result.accounts.size} akun terimpor.")
+                    showHome("brankas")
+                }
+            }
+            .show()
+    }
+
     private fun shareBackup() {
         if (!store.exists()) return toast("Brankas belum dibuat.")
         try {
@@ -1806,6 +1870,17 @@ class MainActivity : Activity() {
             }, { (bytes, imported) -> askImportCredential(bytes, imported) }, {
                 toast("File backup tidak valid: ${it.message}")
             })
+            REQUEST_IMPORT_EXCEL -> runBusy("Membaca file Excel…", {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("File tidak dapat dibuka")
+                ExcelImport.parse(bytes, accounts)
+            }, { result -> confirmExcelImport(result) }, {
+                toast("File Excel tidak valid: ${it.message}")
+            })
+            REQUEST_TEMPLATE_EXCEL -> runBusy("Menyimpan template Excel…", {
+                contentResolver.openOutputStream(uri)?.use { it.write(ExcelImport.templateBytes()) }
+                    ?: throw IllegalStateException("File tujuan tidak dapat dibuka")
+            }, { toast("Template Excel tersimpan.") }, { toast("Gagal menyimpan template: ${it.message}") })
         }
     }
 
@@ -1982,6 +2057,8 @@ class MainActivity : Activity() {
         private const val REQUEST_EXPORT = 1001
         private const val REQUEST_IMPORT = 1002
         private const val REQUEST_NOTIFICATIONS = 1003
+        private const val REQUEST_IMPORT_EXCEL = 1004
+        private const val REQUEST_TEMPLATE_EXCEL = 1005
         private const val UI_PREFS = "ui_prefs"
         private const val KEY_DARK = "dark_mode"
         private const val KEY_LAST_UPDATE_CHECK = "last_update_check"
