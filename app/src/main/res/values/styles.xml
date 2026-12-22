@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.BrankasAkun" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#EEF4FF</item>
+        <item name="android:navigationBarColor">#EEF4FF</item>
+        <item name="android:windowBackground">#EEF4FF</item>
+        <item name="android:colorAccent">#1663FF</item>
+    </style>
+
+    <style name="Theme.BrankasAkun.Dialog.Light" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#1663FF</item>
+        <item name="android:windowBackground">#FFFFFF</item>
+        <item name="android:textColorPrimary">#0B1B3A</item>
+        <item name="android:textColorSecondary">#64748F</item>
+    </style>
+
+    <style name="Theme.BrankasAkun.Dialog.Dark" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#38BDF8</item>
+        <item name="android:windowBackground">#10233F</item>
+        <item name="android:textColorPrimary">#F2F7FF</item>
+        <item name="android:textColorSecondary">#A9BCD8</item>
+    </style>
+</resources>

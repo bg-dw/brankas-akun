@@ -1,0 +1,1879 @@
+package id.brankasakun
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.view.ContextThemeWrapper
+import android.widget.FrameLayout
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.credentials.ClearCredentialStateRequest
+import androidx.credentials.CredentialManager
+import androidx.credentials.CredentialManagerCallback
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.GetCredentialResponse
+import androidx.credentials.exceptions.ClearCredentialException
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.NoCredentialException
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.auth.OAuthProvider
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+
+class MainActivity : Activity() {
+    private lateinit var store: VaultStore
+    private lateinit var auth: FirebaseAuth
+    private lateinit var credentialManager: CredentialManager
+    private val executor = Executors.newSingleThreadExecutor()
+    private val handler = Handler(Looper.getMainLooper())
+
+    private var vault: VaultFile? = null
+    private var vaultKey: ByteArray? = null
+    private var accounts: MutableList<AccountItem> = mutableListOf()
+    private var searchQuery: String = ""
+    private var lastInteractionAt = System.currentTimeMillis()
+    private var pausedAt: Long = 0
+    private var suppressAutoLockUntil: Long = 0
+    private var browserSignInInProgress = false
+    private var handlingPendingAuthResult = false
+    private val signOutGate = GoogleSignOutGate()
+    // Incremented on explicit sign-out so callbacks from an earlier auth
+    // flow (e.g. a pending browser result) cannot act on the new session.
+    private var authFlowGeneration = 0
+    private var lastHandledPendingTask: Any? = null
+    private var darkMode = false
+    private val palette: Palette get() = Palette.of(darkMode)
+    private var currentRoot: View? = null
+    private var currentScreen: (() -> Unit)? = null
+    private var currentTab: String = "brankas"
+
+    // Last window insets seen by any root. Caching them lets a re-rendered
+    // screen (theme toggle / tab switch) start with the correct padding
+    // immediately instead of flashing under the status bar, while the
+    // OnApplyWindowInsetsListener on each new root keeps them current.
+    private var insetTopPx = 0
+    private var insetBottomPx = 0
+    private var insetLeftPx = 0
+    private var insetRightPx = 0
+    private var insetImeBottomPx = 0
+
+    private data class PendingSetup(
+        val email: String,
+        val masterPassword: CharArray,
+        val pin: CharArray,
+        val vaultKey: ByteArray,
+        val recoveryKey: ByteArray
+    )
+    private var pendingSetup: PendingSetup? = null
+
+    private data class PendingImport(
+        val bytes: ByteArray,
+        val importedVault: VaultFile,
+        val importedKey: ByteArray,
+        val importedAccounts: MutableList<AccountItem>
+    )
+    private var pendingImport: PendingImport? = null
+
+    private data class PendingReset(
+        val resetVault: VaultFile,
+        val resetKey: ByteArray,
+        val resetAccounts: MutableList<AccountItem>
+    )
+    private var pendingReset: PendingReset? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        darkMode = getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_DARK, false)
+        store = VaultStore(this)
+        auth = FirebaseAuth.getInstance()
+        credentialManager = CredentialManager.create(this)
+        if (handlePendingAuthResult()) {
+            showGoogleGate(
+                existingVault = store.exists(),
+                message = "Menyelesaikan login Google…"
+            )
+        } else {
+            routeAfterGoogleSession()
+        }
+        handler.postDelayed(autoLockCheck, 30_000)
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        executor.shutdownNow()
+        clearSecrets()
+        super.onDestroy()
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        lastInteractionAt = System.currentTimeMillis()
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun onPause() {
+        pausedAt = System.currentTimeMillis()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (vaultKey != null && pausedAt > 0 && System.currentTimeMillis() > suppressAutoLockUntil &&
+            System.currentTimeMillis() - pausedAt > 3 * 60 * 1000
+        ) {
+            lockVault("Brankas dikunci otomatis.")
+        }
+        // If Android recreated this Activity while the browser/Custom Tab
+        // sign-in was in progress, Firebase keeps the result pending here.
+        if (vaultKey == null) handlePendingAuthResult()
+    }
+
+    private val autoLockCheck = object : Runnable {
+        override fun run() {
+            if (vaultKey != null && System.currentTimeMillis() > suppressAutoLockUntil &&
+                System.currentTimeMillis() - lastInteractionAt > 5 * 60 * 1000
+            ) {
+                lockVault("Brankas dikunci otomatis.")
+            }
+            handler.postDelayed(this, 30_000)
+        }
+    }
+
+
+    // ---------- Firebase / Google gate ----------
+    private fun currentGoogleEmail(): String? = AuthGatePolicy.normalizeEmail(auth.currentUser?.email)
+
+    private fun routeAfterGoogleSession(message: String? = null) {
+        clearSecrets()
+        if (store.exists()) {
+            val currentVault = runCatching { store.readVault() }.getOrNull()
+            if (currentVault == null) {
+                showGoogleGate(existingVault = false, message = "Brankas lokal tidak terbaca. Pulihkan dari backup.")
+                return
+            }
+            vault = currentVault
+            if (AuthGatePolicy.canProceedToVaultUnlock(currentGoogleEmail(), currentVault.email)) {
+                showUnlock(message)
+            } else {
+                val sessionEmail = currentGoogleEmail()
+                showGoogleGate(
+                    existingVault = true,
+                    message = message ?: if (sessionEmail == null) {
+                        "Gunakan akun Google pemilik brankas."
+                    } else {
+                        "Akun Google tidak cocok dengan brankas ini."
+                    }
+                )
+            }
+        } else {
+            val email = currentGoogleEmail()
+            if (email != null) showSetup(email) else showGoogleGate(existingVault = false, message = message)
+        }
+    }
+
+    private fun showGoogleGate(existingVault: Boolean, message: String? = null) {
+        clearSecrets()
+        val (rootView, layout) = root()
+        hero(layout, "Selamat datang", "Masuk untuk membuka brankas")
+        if (message != null) layout.addView(chip(message))
+        val sessionEmail = currentGoogleEmail()
+        if (sessionEmail != null) {
+            val c = card(layout)
+            c.addView(body(sessionEmail))
+            linkButton(c, "Keluar dari akun Google") { signOutGoogle() }
+        }
+        button(layout, "Masuk dengan Google") { signInWithGoogle() }
+        divider(layout, "atau")
+        button(layout, "Masuk lewat browser", primary = false) { signInWithGoogleBrowser() }
+        layout.addView(footerNote("PIN/master password tetap diperlukan."))
+        setScreen(rootView) { showGoogleGate(existingVault, message) }
+    }
+
+    private fun signInWithGoogle() {
+        val webClientId = runCatching { getString(R.string.default_web_client_id) }.getOrNull()
+        if (webClientId.isNullOrBlank()) {
+            infoDialog("Konfigurasi belum lengkap", "Web Client ID Firebase belum tersedia.")
+            return
+        }
+        val googleIdOption = GetGoogleIdOption.Builder()
+            .setFilterByAuthorizedAccounts(false)
+            .setServerClientId(webClientId)
+            .setAutoSelectEnabled(false)
+            .build()
+        val request = GetCredentialRequest.Builder()
+            .addCredentialOption(googleIdOption)
+            .build()
+        val mainExecutor = Executor { command -> handler.post(command) }
+        credentialManager.getCredentialAsync(
+            this,
+            request,
+            null,
+            mainExecutor,
+            object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
+                override fun onResult(result: GetCredentialResponse) {
+                    handleGoogleCredential(result)
+                }
+
+                override fun onError(e: GetCredentialException) {
+                    when (e) {
+                        is NoCredentialException -> showNoGoogleAccountDialog()
+                        is GetCredentialCancellationException -> toast("Masuk dengan Google dibatalkan.")
+                        else -> toast("Login Google gagal. Coba lewat browser.")
+                    }
+                }
+            }
+        )
+    }
+
+    private fun handleGoogleCredential(result: GetCredentialResponse) {
+        val credential = result.credential
+        if (credential.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+            toast("Jenis kredensial Google tidak dikenali. Coba lagi.")
+            return
+        }
+        val googleCredential = runCatching { GoogleIdTokenCredential.createFrom(credential.data) }.getOrNull()
+        val idToken = googleCredential?.idToken
+        if (idToken.isNullOrBlank()) {
+            toast("Token Google tidak diterima. Coba lagi.")
+            return
+        }
+        val firebaseCredential = GoogleAuthProvider.getCredential(idToken, null)
+        auth.signInWithCredential(firebaseCredential).addOnCompleteListener(this) { task ->
+            if (task.isSuccessful) {
+                handleFirebaseSignInSuccess()
+            } else {
+                toast("Login Google ditolak Firebase. Periksa koneksi dan SHA-1.")
+            }
+        }
+    }
+
+    private fun showNoGoogleAccountDialog() {
+        if (isFinishing || isDestroyed) return
+        dialogBuilder()
+            .setTitle("Akun Google tidak ditemukan")
+            .setMessage("Tambahkan akun Google di Pengaturan Android, atau masuk lewat browser.")
+
+            .setPositiveButton("Masuk lewat browser") { _, _ -> signInWithGoogleBrowser() }
+            .setNegativeButton("Nanti saja", null)
+            .show()
+    }
+
+    private fun signInWithGoogleBrowser() {
+        if (browserSignInInProgress) {
+            toast("Login browser sedang berjalan.")
+            return
+        }
+        // A pending result means a previous browser flow already finished
+        // while this Activity was recreated; consume it instead of starting
+        // a second flow. After an explicit sign-out, a stale pending result
+        // is suppressed and must not be consumed here.
+        if (signOutGate.shouldHandlePendingAuthResult() && handlePendingAuthResult()) return
+
+        // The user explicitly asked to sign in again, so the pending result
+        // of this new browser flow may be handled when it returns.
+        val wasSuppressed = !signOutGate.shouldHandlePendingAuthResult()
+        signOutGate.beginExplicitBrowserSignIn()
+        browserSignInInProgress = true
+        toast("Membuka login Google…")
+        try {
+            val provider = OAuthProvider.newBuilder("google.com")
+                .addCustomParameter("prompt", "select_account")
+                .setScopes(listOf("openid", "email", "profile"))
+                .build()
+            val generation = authFlowGeneration
+            auth.startActivityForSignInWithProvider(this, provider)
+                .addOnCompleteListener(this) { task ->
+                    // Ignore completion of a flow superseded by sign-out.
+                    if (generation != authFlowGeneration) return@addOnCompleteListener
+                    browserSignInInProgress = false
+                    if (task.isSuccessful) {
+                        handleFirebaseSignInSuccess()
+                    } else {
+                        handleBrowserSignInFailure(task.exception)
+                    }
+                }
+        } catch (e: Exception) {
+            browserSignInInProgress = false
+            if (wasSuppressed) signOutGate.restorePendingAuthSuppression()
+            handleBrowserSignInFailure(e)
+        }
+    }
+
+    private fun handlePendingAuthResult(): Boolean {
+        // After an explicit sign-out, never let a stale pending browser
+        // result sign the user back in.
+        if (!signOutGate.shouldHandlePendingAuthResult()) return false
+        if (handlingPendingAuthResult) return true
+        val pendingTask = auth.pendingAuthResult ?: return false
+        // The same completed task can be returned again on later resumes;
+        // handle each pending task only once in this Activity instance.
+        if (pendingTask === lastHandledPendingTask) return false
+        lastHandledPendingTask = pendingTask
+        handlingPendingAuthResult = true
+        val generation = authFlowGeneration
+        pendingTask.addOnCompleteListener(this) { task ->
+            handlingPendingAuthResult = false
+            // Ignore results from before an explicit sign-out.
+            if (generation != authFlowGeneration) return@addOnCompleteListener
+            browserSignInInProgress = false
+            if (task.isSuccessful) {
+                handleFirebaseSignInSuccess()
+            } else {
+                handleBrowserSignInFailure(task.exception)
+            }
+        }
+        return true
+    }
+
+    private fun handleFirebaseSignInSuccess() {
+        // A fresh sign-in re-arms the sign-out guard and lifts suppression.
+        signOutGate.onSignInSuccess()
+        val email = currentGoogleEmail()
+        if (email == null) {
+            toast("Email akun Google tidak tersedia.")
+            signOutGoogle()
+        } else {
+            toast("Masuk sebagai $email")
+            routeAfterGoogleSession()
+        }
+    }
+
+    private fun handleBrowserSignInFailure(exception: Exception?) {
+        if (isFinishing || isDestroyed) return
+        val errorCode = (exception as? FirebaseAuthException)?.errorCode
+        val cancelled = errorCode == "ERROR_WEB_CONTEXT_CANCELED" ||
+            exception?.message?.contains("cancel", ignoreCase = true) == true
+        if (cancelled) {
+            infoDialog("Dibatalkan", "Login Google lewat browser dibatalkan.")
+            return
+        }
+        dialogBuilder()
+            .setTitle("Login browser gagal")
+            .setMessage("Periksa internet, provider Google, dan SHA-1 di Firebase.")
+
+            .setPositiveButton("Coba lagi lewat browser") { _, _ -> signInWithGoogleBrowser() }
+            .setNegativeButton("Nanti saja", null)
+            .show()
+    }
+
+    private fun signOutGoogle() {
+        // Guard against double taps / repeated sign-out processing.
+        if (!signOutGate.tryBeginSignOut()) return
+        // Invalidate callbacks from any earlier auth flow so a stale pending
+        // browser result cannot sign the user back in after this sign-out.
+        authFlowGeneration++
+        browserSignInInProgress = false
+        handlingPendingAuthResult = false
+        clearSecrets()
+        auth.signOut()
+        // Navigate immediately and deterministically. Do NOT wait for
+        // clearCredentialStateAsync: on some devices its callback is slow or
+        // never returns, which left the old page on screen looking frozen.
+        routeAfterGoogleSession("Sudah keluar. Brankas dikunci.")
+        // Best-effort cleanup in the background. Its callback must not
+        // navigate again, show late dialogs, or revive the session.
+        runCatching {
+            val mainExecutor = Executor { command -> handler.post(command) }
+            credentialManager.clearCredentialStateAsync(
+                ClearCredentialStateRequest(),
+                null,
+                mainExecutor,
+                object : CredentialManagerCallback<Void?, ClearCredentialException> {
+                    override fun onResult(result: Void?) {
+                        // Intentionally ignored: UI already routed above.
+                    }
+
+                    override fun onError(e: ClearCredentialException) {
+                        // Intentionally ignored: Firebase session is already
+                        // signed out and the vault is already locked.
+                    }
+                }
+            )
+        }
+    }
+
+    // ---------- UI helpers (clean blue/white theme, dark variant) ----------
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun rounded(color: Int, radius: Int = 24, strokeColor: Int? = null): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(radius).toFloat()
+            if (strokeColor != null) setStroke(dp(1), strokeColor)
+        }
+
+    private fun gradient(radius: Int = 30): GradientDrawable =
+        GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(palette.accent2, palette.accent)
+        ).apply { cornerRadius = dp(radius).toFloat() }
+
+    private fun applySystemBars() {
+        // Startup-defensive: system-bar styling is cosmetic and must never
+        // be able to force-close the app on an OEM Android build. All calls
+        // go through AndroidX compat APIs (no direct API 30+ class
+        // references such as WindowInsets.Type / WindowInsetsController in
+        // this Activity), and any failure simply leaves the theme defaults.
+        runCatching {
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
+            val controller = WindowInsetsControllerCompat(window, window.decorView)
+            controller.isAppearanceLightStatusBars = !darkMode
+            controller.isAppearanceLightNavigationBars = !darkMode
+        }
+    }
+
+    private fun setScreen(view: View, rerender: () -> Unit) {
+        currentRoot = view
+        currentScreen = rerender
+        setContentView(view)
+        applySystemBars()
+    }
+
+    private fun collectInputs(view: View?, out: MutableList<Pair<String, String>>) {
+        if (view is EditText) out.add((view.hint?.toString() ?: "") to view.text.toString())
+        if (view is ViewGroup) for (i in 0 until view.childCount) collectInputs(view.getChildAt(i), out)
+    }
+
+    private fun restoreInputs(view: View?, values: MutableList<Pair<String, String>>) {
+        if (view is EditText) {
+            val idx = values.indexOfFirst { it.first == (view.hint?.toString() ?: "") }
+            if (idx >= 0) {
+                val v = values.removeAt(idx).second
+                if (v.isNotEmpty() && view.text.toString() != v) view.setText(v)
+            }
+        }
+        if (view is ViewGroup) for (i in 0 until view.childCount) restoreInputs(view.getChildAt(i), values)
+    }
+
+    private fun toggleDarkMode() {
+        val saved = mutableListOf<Pair<String, String>>()
+        collectInputs(currentRoot, saved)
+        darkMode = !darkMode
+        getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_DARK, darkMode).apply()
+        currentScreen?.invoke()
+        restoreInputs(currentRoot, saved)
+    }
+
+    private fun themeToggle(): View {
+        val size = dp(48)
+        val box = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(size, size)
+            background = rounded(palette.surface, 16, palette.border)
+            elevation = dp(3).toFloat()
+            isClickable = true; isFocusable = true
+            contentDescription = if (darkMode) "Mode terang" else "Mode gelap"
+            setOnClickListener { toggleDarkMode() }
+        }
+        box.addView(IconView(this, if (darkMode) "sun" else "moon", palette.text).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+        })
+        return box
+    }
+
+    private fun logoSquircle(sizeDp: Int): View {
+        val box = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            background = rounded(palette.surface, (sizeDp * 0.32f).toInt(), palette.border)
+            elevation = dp(8).toFloat()
+        }
+        val inner = (sizeDp * 0.72f).toInt()
+        box.addView(LogoView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(inner), dp(inner), Gravity.CENTER)
+        })
+        return box
+    }
+
+    /**
+     * Applies the cached system-bar insets to [layout] (and to the floating
+     * bottom nav inside [frame], when present). Padding is always computed
+     * from fixed base values plus the current insets, so re-applying after a
+     * theme/tab re-render can never accumulate double padding.
+     */
+    private fun applyRootInsets(
+        frame: FrameLayout,
+        layout: LinearLayout,
+        sidePadDp: Int,
+        hasBottomNav: Boolean
+    ) {
+        val bottomPadding = if (hasBottomNav) {
+            // Nav bar height + its bottom margin + a breathing gap, lifted
+            // above the navigation bar; the keyboard wins when it is taller.
+            maxOf(
+                dp(BOTTOM_NAV_HEIGHT_DP + BOTTOM_NAV_MARGIN_DP + 16) + insetBottomPx,
+                insetImeBottomPx + dp(24)
+            )
+        } else {
+            dp(36) + maxOf(insetBottomPx, insetImeBottomPx)
+        }
+        val left = dp(sidePadDp) + insetLeftPx
+        val top = insetTopPx + dp(CONTENT_TOP_EXTRA_DP)
+        val right = dp(sidePadDp) + insetRightPx
+        if (layout.paddingLeft != left || layout.paddingTop != top ||
+            layout.paddingRight != right || layout.paddingBottom != bottomPadding
+        ) {
+            layout.setPadding(left, top, right, bottomPadding)
+        }
+        val nav = frame.findViewWithTag<View>(TAG_BOTTOM_NAV)
+        val params = nav?.layoutParams as? FrameLayout.LayoutParams
+        val navMargin = dp(BOTTOM_NAV_MARGIN_DP) + insetBottomPx
+        if (nav != null && params != null && params.bottomMargin != navMargin) {
+            params.bottomMargin = navMargin
+            nav.layoutParams = params
+        }
+    }
+
+    private fun root(hasBottomNav: Boolean = false): Pair<View, LinearLayout> {
+        val frame = FrameLayout(this).apply { setBackgroundColor(palette.bg) }
+        frame.addView(
+            DecorView(this, palette),
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
+        val sidePad = if (widthDp > 600) ((widthDp - 520) / 2).toInt().coerceAtLeast(24) else 24
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        // Start from the last known insets (no flash under the status bar on
+        // re-render), then keep them exact via the insets listener.
+        applyRootInsets(frame, layout, sidePad, hasBottomNav)
+        ViewCompat.setOnApplyWindowInsetsListener(frame) { _, insets ->
+            // Compat insets only; guarded so a broken OEM insets dispatch
+            // falls back to the fixed safe padding instead of crashing.
+            runCatching {
+                val bars = insets.getInsets(
+                    WindowInsetsCompat.Type.statusBars() or
+                        WindowInsetsCompat.Type.navigationBars() or
+                        WindowInsetsCompat.Type.displayCutout()
+                )
+                val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                if (bars.top != insetTopPx || bars.bottom != insetBottomPx ||
+                    bars.left != insetLeftPx || bars.right != insetRightPx ||
+                    imeBottom != insetImeBottomPx
+                ) {
+                    insetTopPx = bars.top
+                    insetBottomPx = bars.bottom
+                    insetLeftPx = bars.left
+                    insetRightPx = bars.right
+                    insetImeBottomPx = imeBottom
+                    applyRootInsets(frame, layout, sidePad, hasBottomNav)
+                }
+            }
+            insets
+        }
+        scroll.addView(
+            layout,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        frame.addView(
+            scroll,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        return frame to layout
+    }
+
+    /** Top row: small logo + app name + theme toggle. */
+    private fun header(layout: LinearLayout) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val logoBox = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            background = rounded(palette.surface, 14, palette.border)
+            elevation = dp(3).toFloat()
+        }
+        logoBox.addView(LogoView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(32), dp(32), Gravity.CENTER)
+        })
+        row.addView(logoBox)
+        row.addView(TextView(this).apply {
+            text = "Brankas Akun"
+            textSize = 17f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.text)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { leftMargin = dp(12) }
+        })
+        row.addView(themeToggle())
+        layout.addView(row)
+    }
+
+    /** Centered hero like the reference: toggle, big logo, title, subtitle. */
+    private fun hero(layout: LinearLayout, text: String, subtitle: String? = null) {
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        top.addView(themeToggle())
+        layout.addView(top)
+        layout.addView(Space(dp(18)))
+        layout.addView(logoSquircle(118))
+        layout.addView(TextView(this).apply {
+            this.text = text
+            textSize = 34f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.text)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(26), 0, dp(4))
+        })
+        if (subtitle != null) layout.addView(TextView(this).apply {
+            this.text = subtitle
+            textSize = 15f
+            letterSpacing = 0.04f
+            setTextColor(palette.muted)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(22))
+        })
+    }
+
+    private fun Space(heightDp: Int): View = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp))
+    }
+
+    private fun title(layout: LinearLayout, text: String, subtitle: String? = null) {
+        header(layout)
+        layout.addView(TextView(this).apply {
+            this.text = text
+            textSize = 30f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.text)
+            setPadding(0, dp(24), 0, dp(4))
+        })
+        if (subtitle != null) layout.addView(TextView(this).apply {
+            this.text = subtitle
+            textSize = 15f
+            setTextColor(palette.muted)
+            setPadding(0, 0, 0, dp(16))
+        })
+    }
+
+    private fun body(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 15f
+        setTextColor(palette.muted)
+        setLineSpacing(0f, 1.15f)
+        setPadding(0, dp(2), 0, dp(8))
+    }
+
+    private fun footerNote(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 13f
+        setTextColor(palette.muted)
+        gravity = Gravity.CENTER
+        setPadding(0, dp(18), 0, 0)
+    }
+
+    private fun chip(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 14f
+        setTextColor(palette.accent)
+        gravity = Gravity.CENTER
+        background = rounded(palette.chip, 18)
+        setPadding(dp(16), dp(10), dp(16), dp(10))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(14) }
+    }
+
+    private fun divider(layout: LinearLayout, text: String) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(14), 0, dp(6))
+        }
+        fun line() = View(this).apply {
+            setBackgroundColor(palette.border)
+            layoutParams = LinearLayout.LayoutParams(0, dp(1), 1f)
+        }
+        row.addView(line())
+        row.addView(TextView(this).apply {
+            this.text = text.uppercase()
+            textSize = 12f; letterSpacing = 0.18f
+            setTextColor(palette.muted)
+            setPadding(dp(14), 0, dp(14), 0)
+        })
+        row.addView(line())
+        layout.addView(row)
+    }
+
+    private fun label(layout: LinearLayout, text: String) {
+        layout.addView(TextView(this).apply {
+            this.text = text
+            textSize = 13f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.muted)
+            setPadding(dp(6), dp(14), 0, dp(6))
+        })
+    }
+
+    private fun input(
+        layout: LinearLayout,
+        hint: String,
+        value: String = "",
+        password: Boolean = false,
+        pin: Boolean = false,
+        email: Boolean = false,
+        multiline: Boolean = false,
+        icon: String? = null
+    ): EditText {
+        val iconKind = icon ?: when {
+            pin -> "key"
+            password -> "lock"
+            email -> "mail"
+            else -> "user"
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(palette.surface, 22, palette.border)
+            elevation = dp(2).toFloat()
+            setPadding(dp(18), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+            minimumHeight = dp(62)
+        }
+        container.addView(IconView(this, iconKind, palette.muted).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(14) }
+        })
+        val edit = EditText(this).apply {
+            this.hint = hint
+            setText(value)
+            textSize = 16f
+            setBackgroundColor(Color.TRANSPARENT)
+            setTextColor(palette.text)
+            setHintTextColor(palette.muted)
+            setPadding(0, dp(12), 0, dp(12))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            inputType = when {
+                pin -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                password -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                email -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+                multiline -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                else -> InputType.TYPE_CLASS_TEXT
+            }
+            if (multiline) minLines = 3
+        }
+        container.addView(edit)
+        if (password || pin) {
+            var visible = false
+            val eyeBox = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                isClickable = true; isFocusable = true
+                contentDescription = "Tampilkan atau sembunyikan"
+            }
+            fun renderEye() {
+                eyeBox.removeAllViews()
+                eyeBox.addView(IconView(this, if (visible) "eye" else "eyeOff", palette.muted).apply {
+                    layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+                })
+            }
+            renderEye()
+            eyeBox.setOnClickListener {
+                visible = !visible
+                edit.inputType = when {
+                    pin && visible -> InputType.TYPE_CLASS_NUMBER
+                    pin -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                    visible -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+                edit.setSelection(edit.text.length)
+                renderEye()
+            }
+            container.addView(eyeBox)
+        }
+        layout.addView(container)
+        return edit
+    }
+
+    private fun button(
+        layout: LinearLayout,
+        text: String,
+        primary: Boolean = true,
+        danger: Boolean = false,
+        action: () -> Unit
+    ): Button {
+        val b = Button(this).apply {
+            this.text = if (primary && !danger) "$text  →" else text
+            textSize = 16f
+            minHeight = dp(58)
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(
+                when {
+                    danger -> palette.danger
+                    primary -> Color.WHITE
+                    else -> palette.accent
+                }
+            )
+            background = when {
+                danger -> rounded(palette.dangerSurface, 30)
+                primary -> gradient(30)
+                else -> rounded(palette.surface, 30, palette.border)
+            }
+            elevation = if (primary && !danger) dp(6).toFloat() else dp(2).toFloat()
+            stateListAnimator = null
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6); bottomMargin = dp(6) }
+            setOnClickListener { action() }
+        }
+        layout.addView(b)
+        return b
+    }
+
+    /** Compact pill action with icon + label (copy/edit/delete etc.). */
+    private fun pill(
+        parent: LinearLayout,
+        text: String,
+        icon: String,
+        danger: Boolean = false,
+        weight: Float = 0f,
+        action: () -> Unit
+    ): View {
+        val color = if (danger) palette.danger else palette.accent
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = rounded(if (danger) palette.dangerSurface else palette.surfaceAlt, 20)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            minimumHeight = dp(48)
+            isClickable = true; isFocusable = true
+            contentDescription = text
+            layoutParams = if (weight > 0f) {
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight)
+                    .apply { rightMargin = dp(8) }
+            } else {
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(8) }
+            }
+            setOnClickListener { action() }
+        }
+        row.addView(IconView(this, icon, color).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(7) }
+        })
+        row.addView(TextView(this).apply {
+            this.text = text
+            textSize = 14f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(color)
+        })
+        parent.addView(row)
+        return row
+    }
+
+    private fun linkButton(parent: LinearLayout, text: String, action: () -> Unit) {
+        parent.addView(TextView(this).apply {
+            this.text = text
+            textSize = 15f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.accent)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(14), dp(8), dp(14))
+            minimumHeight = dp(48)
+            isClickable = true; isFocusable = true
+            setOnClickListener { action() }
+        })
+    }
+
+    private fun card(layout: LinearLayout): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+            background = rounded(palette.surface, 26, palette.border)
+            elevation = dp(3).toFloat()
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8); bottomMargin = dp(10) }
+        }
+        layout.addView(card)
+        return card
+    }
+
+    private fun sectionTitle(layout: LinearLayout, text: String) {
+        layout.addView(TextView(this).apply {
+            this.text = text
+            textSize = 18f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.text)
+            setPadding(dp(4), dp(22), 0, dp(6))
+        })
+    }
+
+
+    /** Floating bottom navigation: exactly Brankas, Backup, Setting. */
+    private fun bottomNav(frame: FrameLayout, active: String) {
+        val bar = LinearLayout(this).apply {
+            tag = TAG_BOTTOM_NAV
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(palette.surface, 28, palette.border)
+            elevation = dp(10).toFloat()
+            // Fixed height keeps the bar's proportions stable across devices
+            // and font scales; the navigation-bar inset lifts it via margin.
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(BOTTOM_NAV_HEIGHT_DP),
+                Gravity.BOTTOM
+            ).apply {
+                leftMargin = dp(16); rightMargin = dp(16)
+                bottomMargin = dp(BOTTOM_NAV_MARGIN_DP) + insetBottomPx
+            }
+        }
+        listOf(
+            Triple("brankas", "Brankas", "shield"),
+            Triple("backup", "Backup", "backup"),
+            Triple("setting", "Setting", "gear")
+        ).forEach { (tab, label, icon) ->
+            val isActive = tab == active
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(5), dp(4), dp(5))
+                background = if (isActive) gradient(22) else rounded(Color.TRANSPARENT, 22)
+                isClickable = true; isFocusable = true
+                isSelected = isActive
+                contentDescription = if (isActive) "$label, tab aktif" else label
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f
+                ).apply { leftMargin = dp(2); rightMargin = dp(2) }
+                setOnClickListener { if (!isActive) showHome(tab) }
+            }
+            item.addView(IconView(this, icon, if (isActive) Color.WHITE else palette.muted).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+            })
+            item.addView(TextView(this).apply {
+                text = label
+                textSize = 12f
+                typeface = if (isActive) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setTextColor(if (isActive) Color.WHITE else palette.muted)
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                includeFontPadding = false
+                setPadding(0, dp(3), 0, 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            })
+            bar.addView(item)
+        }
+        frame.addView(bar)
+    }
+
+    private fun rootWithNav(active: String): Pair<View, LinearLayout> {
+        val (frame, layout) = root(hasBottomNav = true)
+        bottomNav(frame as FrameLayout, active)
+        return frame to layout
+    }
+
+    /** Minimal rounded icon action with a very short label underneath. */
+    private fun iconAction(
+        parent: LinearLayout,
+        label: String,
+        icon: String,
+        danger: Boolean = false,
+        action: () -> Unit
+    ) {
+        val color = if (danger) palette.danger else palette.accent
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = rounded(if (danger) palette.dangerSurface else palette.surfaceAlt, 20)
+            minimumHeight = dp(58)
+            setPadding(dp(4), dp(8), dp(4), dp(7))
+            isClickable = true; isFocusable = true
+            contentDescription = label
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = dp(8) }
+            setOnClickListener { action() }
+        }
+        box.addView(IconView(this, icon, color).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(21), dp(21))
+        })
+        box.addView(TextView(this).apply {
+            text = label
+            textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(color)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            setPadding(0, dp(4), 0, 0)
+        })
+        parent.addView(box)
+    }
+
+    /** Clean white menu row: icon chip, title, optional subtitle, chevron. */
+    private fun menuRow(
+        parent: LinearLayout,
+        icon: String,
+        title: String,
+        subtitle: String? = null,
+        danger: Boolean = false,
+        action: () -> Unit
+    ) {
+        val color = if (danger) palette.danger else palette.accent
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(palette.surface, 24, palette.border)
+            elevation = dp(2).toFloat()
+            minimumHeight = dp(68)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            isClickable = true; isFocusable = true
+            contentDescription = title
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+            setOnClickListener { action() }
+        }
+        val iconBox = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46)).apply { rightMargin = dp(14) }
+            background = rounded(if (danger) palette.dangerSurface else palette.surfaceAlt, 16)
+        }
+        iconBox.addView(IconView(this, icon, color).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(23), dp(23), Gravity.CENTER)
+        })
+        row.addView(iconBox)
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(TextView(this).apply {
+            text = title
+            textSize = 16f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (danger) palette.danger else palette.text)
+        })
+        if (subtitle != null) texts.addView(TextView(this).apply {
+            text = subtitle
+            textSize = 13f; setTextColor(palette.muted)
+            setPadding(0, dp(2), 0, 0)
+        })
+        row.addView(texts)
+        row.addView(TextView(this).apply {
+            text = "›"
+            textSize = 26f; setTextColor(palette.muted)
+        })
+        parent.addView(row)
+    }
+
+    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+
+    private fun dialogBuilder(): AlertDialog.Builder =
+        AlertDialog.Builder(
+            ContextThemeWrapper(
+                this,
+                if (darkMode) R.style.Theme_BrankasAkun_Dialog_Dark else R.style.Theme_BrankasAkun_Dialog_Light
+            )
+        )
+
+    private fun infoDialog(title: String, message: String) {
+        dialogBuilder().setTitle(title).setMessage(message)
+            .setPositiveButton("Mengerti", null).show()
+    }
+
+    private fun <T> runBusy(message: String, task: () -> T, success: (T) -> Unit, failure: (Exception) -> Unit = { toast(it.message ?: "Terjadi kesalahan") }) {
+        val dialog = dialogBuilder()
+            .setTitle("Brankas Akun")
+            .setMessage(message)
+            .setCancelable(false)
+            .create()
+        dialog.show()
+        executor.execute {
+            try {
+                val result = task()
+                handler.post { dialog.dismiss(); success(result) }
+            } catch (e: Exception) {
+                handler.post { dialog.dismiss(); failure(e) }
+            }
+        }
+    }
+
+    // ---------- Setup ----------
+    private fun showSetup(googleEmail: String = currentGoogleEmail() ?: "") {
+        clearSecrets()
+        val emailValue = AuthGatePolicy.normalizeEmail(googleEmail)
+        if (emailValue == null) {
+            showGoogleGate(existingVault = false)
+            return
+        }
+        val (rootView, layout) = root()
+        hero(layout, "Buat brankas", emailValue)
+        val master = input(layout, "Master password (min. 12 karakter)", password = true)
+        val master2 = input(layout, "Ulangi master password", password = true)
+        val pin = input(layout, "PIN 6 digit", pin = true)
+        val pin2 = input(layout, "Ulangi PIN", pin = true)
+        layout.addView(footerNote("PIN hanya untuk HP ini."))
+
+        button(layout, "Lanjut") {
+            val masterValue = master.text.toString()
+            val pinValue = pin.text.toString()
+            when {
+                !isStrongMaster(masterValue) -> toast("Master password min. 12 karakter, 3 jenis karakter.")
+                masterValue != master2.text.toString() -> toast("Master password belum sama.")
+                pinValue.length != 6 || !pinValue.all { it.isDigit() } -> toast("PIN harus tepat 6 digit angka.")
+                pinValue != pin2.text.toString() -> toast("PIN belum sama.")
+                pinValue in setOf("123456", "654321", "111111", "000000") -> toast("PIN terlalu mudah ditebak. Pilih PIN lain.")
+                else -> {
+                    pendingSetup = PendingSetup(
+                        emailValue, masterValue.toCharArray(), pinValue.toCharArray(),
+                        VaultCrypto.randomBytes(32), VaultCrypto.randomBytes(32)
+                    )
+                    showRecoveryKeySetup()
+                }
+            }
+        }
+        divider(layout, "atau")
+        button(layout, "Pulihkan backup", primary = false) { startImport() }
+        linkButton(layout, "Keluar dari akun Google") { signOutGoogle() }
+        setScreen(rootView) { showSetup(emailValue) }
+    }
+
+    private fun isStrongMaster(value: String): Boolean {
+        if (value.length < 12) return false
+        var kinds = 0
+        if (value.any { it.isLowerCase() }) kinds++
+        if (value.any { it.isUpperCase() }) kinds++
+        if (value.any { it.isDigit() }) kinds++
+        if (value.any { !it.isLetterOrDigit() }) kinds++
+        return kinds >= 3
+    }
+
+    private fun showRecoveryKeySetup() {
+        val pending = pendingSetup ?: return routeAfterGoogleSession()
+        val recoveryText = VaultCrypto.formatRecoveryKey(pending.recoveryKey)
+        val (rootView, layout) = root()
+        title(layout, "Recovery key", "Ditampilkan sekali. Simpan terpisah dari HP.")
+        val c = card(layout)
+        c.addView(TextView(this).apply {
+            text = recoveryText
+            textSize = 19f
+            typeface = Typeface.MONOSPACE
+            setTextColor(palette.text)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+        })
+        button(c, "Salin recovery key", primary = false) { copyToClipboard("Recovery key", recoveryText) }
+        val check = CheckBox(this).apply {
+            text = "Sudah kusimpan di tempat aman"
+            textSize = 15f
+            setTextColor(palette.text)
+            buttonTintList = android.content.res.ColorStateList.valueOf(palette.accent)
+            setPadding(0, dp(14), 0, dp(8))
+        }
+        layout.addView(check)
+        layout.addView(chip("Master + recovery key hilang = data tidak pulih."))
+        button(layout, "Selesai") {
+            if (!check.isChecked) {
+                toast("Centang dulu setelah recovery key disimpan.")
+                return@button
+            }
+            runBusy("Membuat brankas…", {
+                val salt = VaultCrypto.randomBytes(32)
+                val kek = VaultCrypto.deriveKey(pending.masterPassword, salt, VaultCrypto.MASTER_ITERATIONS)
+                val now = System.currentTimeMillis()
+                val newVault = VaultFile(
+                    email = pending.email, createdAt = now, updatedAt = now,
+                    iterations = VaultCrypto.MASTER_ITERATIONS, masterSalt = salt,
+                    masterWrapped = VaultCrypto.wrapKey(kek, pending.vaultKey, MASTER_AAD),
+                    recoveryWrapped = VaultCrypto.wrapKey(pending.recoveryKey, pending.vaultKey, RECOVERY_AAD),
+                    vaultIv = ByteArray(12), vaultCiphertext = ByteArray(0)
+                )
+                kek.fill(0)
+                store.encryptAccounts(newVault, pending.vaultKey, emptyList())
+                store.writeVault(newVault)
+                store.savePin(pending.pin, pending.vaultKey)
+                newVault
+            }, { newVault ->
+                vault = newVault
+                vaultKey = pending.vaultKey.copyOf()
+                accounts = mutableListOf()
+                pendingSetup = null
+                BackupJobService.schedule(this)
+                requestNotificationPermission()
+                toast("Brankas berhasil dibuat.")
+                showHome()
+            })
+        }
+        linkButton(layout, "Kembali") { pendingSetup = null; routeAfterGoogleSession() }
+        setScreen(rootView) { showRecoveryKeySetup() }
+    }
+
+    // ---------- Unlock ----------
+    private fun showUnlock(message: String? = null) {
+        val currentVault = vault ?: runCatching { store.readVault() }.getOrNull()
+        if (currentVault == null) return routeAfterGoogleSession()
+        vault = currentVault
+        if (!AuthGatePolicy.canProceedToVaultUnlock(currentGoogleEmail(), currentVault.email)) {
+            showGoogleGate(existingVault = true)
+            return
+        }
+        val (rootView, layout) = root()
+        hero(layout, "Selamat datang", currentVault.email)
+        if (message != null) layout.addView(chip(message))
+
+        if (store.hasPin()) {
+            val pin = input(layout, "PIN 6 digit", pin = true)
+            button(layout, "Buka") {
+                val pinValue = pin.text.toString()
+                if (pinValue.length != 6) return@button toast("PIN harus 6 digit.")
+                runBusy("Memeriksa PIN…", {
+                    store.unlockWithPin(pinValue.toCharArray())
+                }, { result ->
+                    when (result) {
+                        is VaultStore.PinResult.Success -> unlockWithKey(result.vaultKey)
+                        is VaultStore.PinResult.Wrong -> {
+                            if (result.disabled) {
+                                toast("PIN nonaktif. Gunakan master password.")
+                                showUnlock()
+                            } else if (result.lockedUntil > System.currentTimeMillis()) {
+                                val seconds = ((result.lockedUntil - System.currentTimeMillis()) / 1000).coerceAtLeast(1)
+                                toast("PIN salah. Coba lagi dalam $seconds detik.")
+                            } else toast("PIN salah.")
+                        }
+                        is VaultStore.PinResult.Locked -> {
+                            val seconds = ((result.lockedUntil - System.currentTimeMillis()) / 1000).coerceAtLeast(1)
+                            toast("PIN terkunci sementara. Coba lagi dalam $seconds detik.")
+                        }
+                        VaultStore.PinResult.Missing -> showUnlock("Gunakan master password.")
+                    }
+                })
+            }
+        }
+        if (store.hasPin()) divider(layout, "atau")
+        val master = input(layout, "Master password", password = true)
+        button(layout, "Buka dengan master", primary = !store.hasPin()) {
+            val value = master.text.toString()
+            if (value.isEmpty()) return@button toast("Isi master password dulu.")
+            runBusy("Membuka brankas…", {
+                val kek = VaultCrypto.deriveKey(value.toCharArray(), currentVault.masterSalt, currentVault.iterations)
+                try {
+                    VaultCrypto.unwrapKey(kek, currentVault.masterWrapped, MASTER_AAD)
+                } finally { kek.fill(0) }
+            }, { key -> unlockWithKey(key) }, { toast("Master password salah atau data rusak.") })
+        }
+
+        linkButton(layout, "Lupa PIN/master?") { showForgot() }
+        val links = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        layout.addView(links)
+        pill(links, "Pulihkan backup", "import") { startImport() }
+        pill(links, "Keluar Google", "user") { signOutGoogle() }
+        setScreen(rootView) { showUnlock(message) }
+    }
+
+    private fun unlockWithKey(key: ByteArray) {
+        val currentVault = vault ?: return
+        runBusy("Mendekripsi data…", {
+            store.decryptAccounts(currentVault, key)
+        }, { decrypted ->
+            vaultKey = key
+            accounts = decrypted
+            lastInteractionAt = System.currentTimeMillis()
+            BackupJobService.schedule(this)
+            showHome()
+        }, {
+            key.fill(0)
+            toast("Brankas tidak dapat dibuka.")
+        })
+    }
+
+    private fun showForgot() {
+        val (rootView, layout) = root()
+        title(layout, "Pemulihan", "Masukkan recovery key.")
+        val recovery = input(layout, "XXXX-XXXX-XXXX-…", multiline = true, icon = "key")
+        button(layout, "Verifikasi") {
+            runBusy("Memverifikasi recovery key…", {
+                val currentVault = vault ?: store.readVault()
+                val recoveryBytes = VaultCrypto.parseRecoveryKey(recovery.text.toString())
+                val key = VaultCrypto.unwrapKey(recoveryBytes, currentVault.recoveryWrapped, RECOVERY_AAD)
+                recoveryBytes.fill(0)
+                val decrypted = store.decryptAccounts(currentVault, key)
+                PendingReset(currentVault, key, decrypted)
+            }, { reset ->
+                pendingReset = reset
+                showResetCredentials()
+            }, { toast("Recovery key salah atau formatnya tidak benar.") })
+        }
+        linkButton(layout, "Reset lewat email?") {
+            infoDialog("Belum aktif", "Reset email belum aktif. Gunakan recovery key.")
+        }
+        linkButton(layout, "Kembali") { showUnlock() }
+        setScreen(rootView) { showForgot() }
+    }
+
+    private fun showResetCredentials() {
+        val reset = pendingReset ?: return showUnlock()
+        val (rootView, layout) = root()
+        title(layout, "Kunci baru", "Buat master password dan PIN baru.")
+        val master = input(layout, "Master password baru (min. 12)", password = true)
+        val master2 = input(layout, "Ulangi master password", password = true)
+        val pin = input(layout, "PIN baru 6 digit", pin = true)
+        val pin2 = input(layout, "Ulangi PIN", pin = true)
+        button(layout, "Simpan & buka") {
+            val masterValue = master.text.toString(); val pinValue = pin.text.toString()
+            when {
+                !isStrongMaster(masterValue) -> toast("Master password belum cukup kuat.")
+                masterValue != master2.text.toString() -> toast("Master password belum sama.")
+                pinValue.length != 6 || !pinValue.all { it.isDigit() } -> toast("PIN harus tepat 6 digit angka.")
+                pinValue != pin2.text.toString() -> toast("PIN belum sama.")
+                else -> runBusy("Memperbarui kunci…", {
+                    val salt = VaultCrypto.randomBytes(32)
+                    val kek = VaultCrypto.deriveKey(masterValue.toCharArray(), salt, VaultCrypto.MASTER_ITERATIONS)
+                    reset.resetVault.masterSalt = salt
+                    reset.resetVault.iterations = VaultCrypto.MASTER_ITERATIONS
+                    reset.resetVault.masterWrapped = VaultCrypto.wrapKey(kek, reset.resetKey, MASTER_AAD)
+                    kek.fill(0)
+                    store.encryptAccounts(reset.resetVault, reset.resetKey, reset.resetAccounts)
+                    store.writeVault(reset.resetVault)
+                    store.savePin(pinValue.toCharArray(), reset.resetKey)
+                    reset
+                }, { done ->
+                    vault = done.resetVault
+                    vaultKey = done.resetKey
+                    accounts = done.resetAccounts
+                    pendingReset = null
+                    toast("Kunci baru tersimpan.")
+                    showHome()
+                })
+            }
+        }
+        setScreen(rootView) { showResetCredentials() }
+    }
+
+    private fun showGoogleInfo() {
+        infoDialog(
+            "Status Google",
+            "Login Google aktif: ${currentGoogleEmail() ?: "-"}. PIN/master tetap diperlukan. Reset email & backup otomatis belum aktif."
+        )
+    }
+
+    // ---------- Home / CRUD ----------
+    private fun showHome(tab: String = currentTab) {
+        if (vaultKey == null) return showUnlock()
+        // "keamanan" was the pre-1.2.1 id of the Setting tab.
+        currentTab = if (tab == "keamanan") "setting" else tab
+        val (rootView, layout) = rootWithNav(currentTab)
+        header(layout)
+        when (currentTab) {
+            "backup" -> showBackupTab(layout)
+            "setting" -> showSettingTab(layout)
+            else -> showVaultTab(layout)
+        }
+        setScreen(rootView) { showHome(currentTab) }
+    }
+
+    private fun tabTitle(layout: LinearLayout, text: String, subtitle: String) {
+        layout.addView(TextView(this).apply {
+            this.text = text
+            textSize = 32f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.text)
+            setPadding(0, dp(24), 0, dp(2))
+        })
+        layout.addView(body(subtitle))
+    }
+
+    private fun showVaultTab(layout: LinearLayout) {
+        tabTitle(layout, "Brankas", "${accounts.size} akun tersimpan")
+        val search = input(layout, "Cari akun", searchQuery, icon = "search")
+        button(layout, "＋  Tambah akun") { showAccountForm(null) }
+        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        layout.addView(listContainer)
+        fun renderList() {
+            listContainer.removeAllViews()
+            val q = searchQuery.trim().lowercase()
+            val filtered = accounts.filter {
+                q.isEmpty() || it.service.lowercase().contains(q) || it.username.lowercase().contains(q) ||
+                    it.category.lowercase().contains(q) || it.url.lowercase().contains(q)
+            }.sortedBy { it.service.lowercase() }
+            if (filtered.isEmpty()) {
+                val empty = card(listContainer)
+                empty.addView(TextView(this).apply {
+                    text = if (accounts.isEmpty()) "Belum ada akun" else "Tidak ditemukan"
+                    textSize = 17f; typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(palette.text); gravity = Gravity.CENTER
+                    setPadding(0, dp(14), 0, dp(14))
+                })
+            }
+            filtered.forEach { account ->
+                val c = card(listContainer)
+                val topRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                }
+                topRow.addView(TextView(this).apply {
+                    text = account.service.trim().firstOrNull()?.uppercase() ?: "?"
+                    textSize = 20f; typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE); gravity = Gravity.CENTER
+                    background = gradient(18)
+                    layoutParams = LinearLayout.LayoutParams(dp(52), dp(52)).apply { rightMargin = dp(14) }
+                })
+                val names = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                names.addView(TextView(this).apply {
+                    text = account.service
+                    textSize = 19f; typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(palette.text)
+                })
+                names.addView(TextView(this).apply {
+                    text = account.username
+                    textSize = 14f; setTextColor(palette.muted)
+                })
+                topRow.addView(names)
+                if (account.category.isNotBlank()) {
+                    topRow.addView(TextView(this).apply {
+                        text = account.category
+                        textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(palette.accent)
+                        background = rounded(palette.chip, 14)
+                        setPadding(dp(10), dp(5), dp(10), dp(5))
+                    })
+                }
+                c.addView(topRow)
+                if (account.url.isNotBlank()) c.addView(body(account.url))
+                if (account.note.isNotBlank()) c.addView(body(account.note))
+
+                var visible = false
+                val passRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    background = rounded(palette.surfaceAlt, 18)
+                    setPadding(dp(16), dp(4), dp(6), dp(4))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(12); bottomMargin = dp(12) }
+                    minimumHeight = dp(52)
+                }
+                val passwordText = TextView(this).apply {
+                    text = "••••••••"
+                    textSize = 16f; setTextColor(palette.text)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                passRow.addView(passwordText)
+                val eyeBox = FrameLayout(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                    isClickable = true; isFocusable = true
+                    contentDescription = "Tampilkan atau sembunyikan password ${account.service}"
+                }
+                fun renderEye() {
+                    eyeBox.removeAllViews()
+                    eyeBox.addView(IconView(this, if (visible) "eye" else "eyeOff", palette.muted).apply {
+                        layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+                    })
+                }
+                renderEye()
+                eyeBox.setOnClickListener {
+                    visible = !visible
+                    passwordText.text = if (visible) account.password else "••••••••"
+                    renderEye()
+                }
+                passRow.addView(eyeBox)
+                c.addView(passRow)
+
+                val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                iconAction(actions, "Username", "user") { copyToClipboard("Username", account.username) }
+                iconAction(actions, "Password", "key") { copyToClipboard("Password", account.password) }
+                iconAction(actions, "Edit", "edit") { showAccountForm(account) }
+                iconAction(actions, "Hapus", "trash", danger = true) { confirmDelete(account) }
+                c.addView(actions)
+            }
+        }
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                searchQuery = s?.toString() ?: ""; renderList()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        renderList()
+    }
+
+    private fun showBackupTab(layout: LinearLayout) {
+        tabTitle(layout, "Backup", "Selalu terenkripsi")
+        val status = card(layout)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        }
+        val iconBox = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(52), dp(52)).apply { rightMargin = dp(14) }
+            background = gradient(18)
+        }
+        iconBox.addView(IconView(this, "shield", Color.WHITE).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER)
+        })
+        row.addView(iconBox)
+        row.addView(TextView(this).apply {
+            text = BackupJobService.statusText(this@MainActivity)
+            textSize = 15f; setTextColor(palette.text)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        status.addView(row)
+        layout.addView(Space(10))
+        menuRow(layout, "export", "Ekspor file", ".brankasbackup") { startExport() }
+        menuRow(layout, "globe", "Bagikan", "Drive / Gmail") { shareBackup() }
+        menuRow(layout, "import", "Impor / pulihkan", "Dari file backup") { startImport() }
+        layout.addView(footerNote("Membuka backup perlu master password atau recovery key."))
+    }
+
+    private fun showSettingTab(layout: LinearLayout) {
+        tabTitle(layout, "Setting", vault?.email ?: "")
+        if (store.hasPin()) {
+            menuRow(layout, "key", "PIN cepat", "Aktif di HP ini") {
+                infoDialog("PIN cepat", "PIN aktif. PIN hanya membuka brankas di HP ini; backup tetap perlu master password atau recovery key.")
+            }
+        } else {
+            menuRow(layout, "key", "Buat PIN cepat", "Buka lebih cepat di HP ini") { showCreatePin() }
+        }
+        menuRow(layout, "info", "Status Google", currentGoogleEmail() ?: "Belum masuk") { showGoogleInfo() }
+        menuRow(layout, "shield", "Enkripsi", "AES-256-GCM • kunci otomatis 5 menit") {
+            infoDialog(
+                "Enkripsi",
+                "Vault AES-256-GCM. Master password PBKDF2-HMAC-SHA256 ${VaultCrypto.MASTER_ITERATIONS} iterasi. PIN dilindungi Android Keystore."
+            )
+        }
+        menuRow(layout, "user", "Keluar Google", "Brankas ikut terkunci") { signOutGoogle() }
+        menuRow(layout, "lock", "Kunci sekarang", danger = true) { lockVault("Brankas dikunci.") }
+    }
+
+    private fun showCreatePin() {
+        val key = vaultKey ?: return showUnlock()
+        val (rootView, layout) = root()
+        title(layout, "PIN cepat", "Hanya untuk HP ini.")
+        val pin = input(layout, "PIN 6 digit", pin = true)
+        val pin2 = input(layout, "Ulangi PIN", pin = true)
+        button(layout, "Simpan PIN") {
+            val value = pin.text.toString()
+            if (value.length != 6 || !value.all { it.isDigit() }) return@button toast("PIN harus 6 digit angka.")
+            if (value != pin2.text.toString()) return@button toast("PIN belum sama.")
+            runBusy("Menyimpan PIN…", { store.savePin(value.toCharArray(), key) }, {
+                toast("PIN aktif."); showHome("setting")
+            })
+        }
+        linkButton(layout, "Kembali") { showHome("setting") }
+        setScreen(rootView) { showCreatePin() }
+    }
+
+    private fun showAccountForm(existing: AccountItem?) {
+        if (vaultKey == null) return showUnlock()
+        val (rootView, layout) = root()
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
+        top.addView(themeToggle())
+        layout.addView(top)
+        layout.addView(Space(8))
+        layout.addView(logoSquircle(78))
+        layout.addView(TextView(this).apply {
+            text = if (existing == null) "Tambah akun" else "Edit akun"
+            textSize = 30f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.text); gravity = Gravity.CENTER
+            setPadding(0, dp(18), 0, dp(18))
+        })
+        val errorText = TextView(this).apply {
+            textSize = 14f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.danger); gravity = Gravity.CENTER
+            background = rounded(palette.dangerSurface, 18)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        }
+        layout.addView(errorText)
+        val service = input(layout, "Nama layanan *", existing?.service ?: "", icon = "shield")
+        val username = input(layout, "Username / email *", existing?.username ?: "", icon = "user")
+        val password = input(layout, "Password *", existing?.password ?: "", password = true)
+        val genRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        pill(genRow, "Buat password kuat", "dice") {
+            password.setText(VaultCrypto.generatePassword(20))
+            toast("Password kuat dibuat.")
+        }
+        layout.addView(genRow)
+        layout.addView(Space(12))
+        val url = input(layout, "URL (opsional)", existing?.url ?: "", icon = "globe")
+        val category = input(layout, "Kategori (opsional)", existing?.category ?: "", icon = "tag")
+        val note = input(layout, "Catatan (opsional)", existing?.note ?: "", multiline = true, icon = "note")
+
+        button(layout, "Simpan") {
+            val serviceValue = service.text.toString().trim()
+            val usernameValue = username.text.toString().trim()
+            val passwordValue = password.text.toString()
+            if (serviceValue.isEmpty() || usernameValue.isEmpty() || passwordValue.isEmpty()) {
+                errorText.text = "Layanan, username, dan password wajib diisi."
+                errorText.visibility = View.VISIBLE
+                when {
+                    serviceValue.isEmpty() -> service.requestFocus()
+                    usernameValue.isEmpty() -> username.requestFocus()
+                    else -> password.requestFocus()
+                }
+                return@button
+            }
+            if (existing == null) {
+                accounts.add(AccountItem(
+                    service = serviceValue, url = url.text.toString().trim(), username = usernameValue,
+                    password = passwordValue, category = category.text.toString().trim(), note = note.text.toString().trim()
+                ))
+            } else {
+                existing.service = serviceValue; existing.url = url.text.toString().trim()
+                existing.username = usernameValue; existing.password = passwordValue
+                existing.category = category.text.toString().trim(); existing.note = note.text.toString().trim()
+                existing.updatedAt = System.currentTimeMillis()
+            }
+            saveAccounts { toast("Tersimpan."); showHome("brankas") }
+        }
+        linkButton(layout, "Batal") { showHome("brankas") }
+        setScreen(rootView) { showAccountForm(existing) }
+    }
+
+    private fun confirmDelete(account: AccountItem) {
+        dialogBuilder()
+            .setTitle("Hapus akun?")
+            .setMessage("${account.service} akan dihapus permanen.")
+            .setNegativeButton("Batal", null)
+            .setPositiveButton("Hapus") { _, _ ->
+                accounts.removeAll { it.id == account.id }
+                saveAccounts { toast("Akun dihapus."); showHome("brankas") }
+            }.show()
+    }
+
+    private fun saveAccounts(done: () -> Unit) {
+        val currentVault = vault ?: return
+        val key = vaultKey ?: return
+        runBusy("Menyimpan…", {
+            store.encryptAccounts(currentVault, key, accounts)
+            store.writeVault(currentVault)
+        }, { done() }, { toast("Gagal menyimpan: ${it.message}") })
+    }
+
+    private fun copyToClipboard(label: String, value: String) {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText(label, value))
+        toast("$label disalin.")
+        handler.postDelayed({
+            val current = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+            if (current == value) {
+                if (Build.VERSION.SDK_INT >= 28) clipboard.clearPrimaryClip()
+                else clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+            }
+        }, 30_000)
+    }
+
+    private fun lockVault(message: String? = null) {
+        clearSecrets()
+        searchQuery = ""
+        routeAfterGoogleSession(message)
+    }
+
+    private fun clearSecrets() {
+        vaultKey?.fill(0); vaultKey = null
+        accounts.forEach { it.password = ""; it.note = "" }
+        accounts = mutableListOf()
+        pendingSetup?.let { it.masterPassword.fill('\u0000'); it.pin.fill('\u0000'); it.vaultKey.fill(0); it.recoveryKey.fill(0) }
+        pendingSetup = null
+        pendingImport?.importedKey?.fill(0); pendingImport = null
+        pendingReset?.resetKey?.fill(0); pendingReset = null
+    }
+
+    // ---------- Backup export/import/share ----------
+    private fun startExport() {
+        if (!store.exists()) return toast("Brankas belum dibuat.")
+        suppressAutoLockUntil = System.currentTimeMillis() + 10 * 60 * 1000
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/octet-stream"
+            putExtra(Intent.EXTRA_TITLE, "brankas-akun-backup.brankasbackup")
+        }
+        startActivityForResult(intent, REQUEST_EXPORT)
+    }
+
+    private fun startImport() {
+        suppressAutoLockUntil = System.currentTimeMillis() + 10 * 60 * 1000
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        startActivityForResult(intent, REQUEST_IMPORT)
+    }
+
+    private fun shareBackup() {
+        if (!store.exists()) return toast("Brankas belum dibuat.")
+        try {
+            val dir = File(cacheDir, "shared").apply { mkdirs() }
+            val file = File(dir, "backup.brankasbackup")
+            file.writeBytes(store.readVaultBytes())
+            val uri = Uri.parse("content://id.brankasakun.fileprovider/backup.brankasbackup")
+            suppressAutoLockUntil = System.currentTimeMillis() + 10 * 60 * 1000
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/octet-stream"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "Backup terenkripsi Brankas Akun")
+                putExtra(Intent.EXTRA_TEXT, "Backup Brankas Akun terenkripsi.")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "Bagikan backup"))
+        } catch (e: Exception) {
+            toast("Gagal menyiapkan backup: ${e.message}")
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        when (requestCode) {
+            REQUEST_EXPORT -> runBusy("Mengekspor backup terenkripsi…", {
+                contentResolver.openOutputStream(uri)?.use { it.write(store.readVaultBytes()) }
+                    ?: throw IllegalStateException("File tujuan tidak dapat dibuka")
+            }, { toast("Backup diekspor.") }, { toast("Ekspor gagal: ${it.message}") })
+            REQUEST_IMPORT -> runBusy("Membaca file backup…", {
+                val bytes = contentResolver.openInputStream(uri)?.use { input ->
+                    val dataBytes = input.readBytes()
+                    require(dataBytes.size <= 5 * 1024 * 1024) { "File backup terlalu besar" }
+                    dataBytes
+                } ?: throw IllegalStateException("File tidak dapat dibuka")
+                val imported = VaultFile.fromJson(JSONObject(bytes.toString(Charsets.UTF_8)))
+                bytes to imported
+            }, { (bytes, imported) -> askImportCredential(bytes, imported) }, {
+                toast("File backup tidak valid: ${it.message}")
+            })
+        }
+    }
+
+    private fun askImportCredential(bytes: ByteArray, imported: VaultFile) {
+        if (!AuthGatePolicy.canImportBackup(currentGoogleEmail(), imported.email)) {
+            infoDialog("Email tidak cocok", "Backup untuk ${imported.email}. Masuk dengan akun Google tersebut.")
+            return
+        }
+        dialogBuilder()
+            .setTitle("Buka backup")
+            .setMessage("${imported.email} • vault aktif belum ditimpa.")
+            .setItems(arrayOf("Master password", "Recovery key")) { _, which ->
+                showImportCredentialInput(bytes, imported, which == 1)
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun showImportCredentialInput(bytes: ByteArray, imported: VaultFile, useRecovery: Boolean) {
+        val (rootView, layout) = root()
+        title(layout, "Verifikasi backup", imported.email)
+        val credential = input(
+            layout,
+            if (useRecovery) "Recovery key" else "Master password",
+            password = !useRecovery,
+            multiline = useRecovery,
+            icon = if (useRecovery) "key" else "lock"
+        )
+        button(layout, "Periksa backup") {
+            val value = credential.text.toString()
+            runBusy("Memeriksa backup…", {
+                val key = if (useRecovery) {
+                    val recovery = VaultCrypto.parseRecoveryKey(value)
+                    try { VaultCrypto.unwrapKey(recovery, imported.recoveryWrapped, RECOVERY_AAD) }
+                    finally { recovery.fill(0) }
+                } else {
+                    val kek = VaultCrypto.deriveKey(value.toCharArray(), imported.masterSalt, imported.iterations)
+                    try { VaultCrypto.unwrapKey(kek, imported.masterWrapped, MASTER_AAD) }
+                    finally { kek.fill(0) }
+                }
+                val decrypted = store.decryptAccounts(imported, key)
+                PendingImport(bytes, imported, key, decrypted)
+            }, { pending ->
+                pendingImport = pending
+                dialogBuilder()
+                    .setTitle("Pulihkan backup?")
+                    .setMessage("${pending.importedAccounts.size} akun • ${pending.importedVault.email}. Vault aktif akan diganti.")
+                    .setNegativeButton("Batal") { _, _ -> pendingImport = null; if (vaultKey != null) showHome() else showUnlock() }
+                    .setPositiveButton("Lanjut") { _, _ -> showImportPin() }
+                    .show()
+            }, { toast("Backup tidak dapat dibuka.") })
+        }
+        linkButton(layout, "Batal") { if (vaultKey != null) showHome() else routeAfterGoogleSession() }
+        setScreen(rootView) { showImportCredentialInput(bytes, imported, useRecovery) }
+    }
+
+    private fun showImportPin() {
+        val pending = pendingImport ?: return
+        val (rootView, layout) = root()
+        title(layout, "PIN baru", "Untuk HP ini.")
+        val pin = input(layout, "PIN 6 digit", pin = true)
+        val pin2 = input(layout, "Ulangi PIN", pin = true)
+        button(layout, "Pulihkan") {
+            val value = pin.text.toString()
+            if (value.length != 6 || !value.all { it.isDigit() }) return@button toast("PIN harus tepat 6 digit angka.")
+            if (value != pin2.text.toString()) return@button toast("PIN belum sama.")
+            runBusy("Memulihkan backup…", {
+                store.writeVaultBytes(pending.bytes)
+                store.savePin(value.toCharArray(), pending.importedKey)
+                pending
+            }, { done ->
+                vault = done.importedVault
+                vaultKey = done.importedKey
+                accounts = done.importedAccounts
+                pendingImport = null
+                BackupJobService.schedule(this)
+                requestNotificationPermission()
+                toast("Backup dipulihkan.")
+                showHome()
+            }, { toast("Pemulihan gagal: ${it.message}") })
+        }
+        setScreen(rootView) { showImportPin() }
+    }
+
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+        }
+    }
+
+    companion object {
+        private const val MASTER_AAD = "brankas-akun-master-wrap-v1"
+        private const val RECOVERY_AAD = "brankas-akun-recovery-wrap-v1"
+        private const val REQUEST_EXPORT = 1001
+        private const val REQUEST_IMPORT = 1002
+        private const val REQUEST_NOTIFICATIONS = 1003
+        private const val UI_PREFS = "ui_prefs"
+        private const val KEY_DARK = "dark_mode"
+        // Extra breathing room below the status bar on every screen.
+        private const val CONTENT_TOP_EXTRA_DP = 18
+        private const val BOTTOM_NAV_HEIGHT_DP = 72
+        private const val BOTTOM_NAV_MARGIN_DP = 12
+        private const val TAG_BOTTOM_NAV = "brankas_bottom_nav"
+    }
+}
