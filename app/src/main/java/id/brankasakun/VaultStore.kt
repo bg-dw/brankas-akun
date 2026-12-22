@@ -54,25 +54,50 @@ data class VaultFile(
     }
 
     companion object {
+        /**
+         * Baca dan validasi file vault/backup. Batas iterasi dan ukuran
+         * bidang mencegah file backup jahat membuat aplikasi menggantung
+         * (iterasi PBKDF2 raksasa) atau menerima parameter kripto lemah.
+         *
+         * @param json isi file vault/backup.
+         * @return vault yang tervalidasi bentuknya.
+         */
         fun fromJson(json: JSONObject): VaultFile {
             require(json.optString("format") == "brankas-akun") { "Format backup tidak dikenali" }
             require(json.optInt("version") == 1) { "Versi backup belum didukung" }
+            val iterations = json.getInt("iterations")
+            require(iterations in 10_000..2_000_000) { "Parameter enkripsi backup tidak wajar" }
+            val email = json.getString("email")
+            require(email.isNotBlank()) { "Email backup kosong" }
+            val masterSalt = VaultCrypto.decode(json.getString("masterSalt"))
+            require(masterSalt.size in 16..64) { "Salt backup tidak wajar" }
+            val masterWrapped = VaultCrypto.Encrypted(
+                VaultCrypto.decode(json.getString("masterWrappedIv")),
+                VaultCrypto.decode(json.getString("masterWrappedKey"))
+            )
+            val recoveryWrapped = VaultCrypto.Encrypted(
+                VaultCrypto.decode(json.getString("recoveryWrappedIv")),
+                VaultCrypto.decode(json.getString("recoveryWrappedKey"))
+            )
+            // Bungkusan kunci = 32 byte kunci + 16 byte tag GCM, IV 12 byte.
+            require(masterWrapped.iv.size == 12 && masterWrapped.ciphertext.size == 48) {
+                "Bungkusan kunci master tidak wajar"
+            }
+            require(recoveryWrapped.iv.size == 12 && recoveryWrapped.ciphertext.size == 48) {
+                "Bungkusan recovery key tidak wajar"
+            }
+            val vaultIv = VaultCrypto.decode(json.getString("vaultIv"))
+            require(vaultIv.size == 12) { "IV vault tidak wajar" }
             return VaultFile(
                 version = 1,
-                email = json.getString("email"),
+                email = email,
                 createdAt = json.optLong("createdAt"),
                 updatedAt = json.optLong("updatedAt"),
-                iterations = json.getInt("iterations"),
-                masterSalt = VaultCrypto.decode(json.getString("masterSalt")),
-                masterWrapped = VaultCrypto.Encrypted(
-                    VaultCrypto.decode(json.getString("masterWrappedIv")),
-                    VaultCrypto.decode(json.getString("masterWrappedKey"))
-                ),
-                recoveryWrapped = VaultCrypto.Encrypted(
-                    VaultCrypto.decode(json.getString("recoveryWrappedIv")),
-                    VaultCrypto.decode(json.getString("recoveryWrappedKey"))
-                ),
-                vaultIv = VaultCrypto.decode(json.getString("vaultIv")),
+                iterations = iterations,
+                masterSalt = masterSalt,
+                masterWrapped = masterWrapped,
+                recoveryWrapped = recoveryWrapped,
+                vaultIv = vaultIv,
                 vaultCiphertext = VaultCrypto.decode(json.getString("vaultCiphertext"))
             )
         }
@@ -291,12 +316,27 @@ class VaultStore(private val context: Context) {
         return generator.generateKey()
     }
 
+    /**
+     * Tulis file lewat berkas sementara + fsync + rename, supaya mati
+     * listrik di tengah penulisan tidak meninggalkan vault setengah jadi.
+     *
+     * @param file file tujuan.
+     * @param bytes isi baru file.
+     */
     private fun writeAtomically(file: File, bytes: ByteArray) {
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.outputStream().use { it.write(bytes); it.flush() }
+        java.io.FileOutputStream(tmp).use { out ->
+            out.write(bytes)
+            out.flush()
+            out.fd.sync()
+        }
         if (!tmp.renameTo(file)) {
-            file.outputStream().use { it.write(bytes) }
+            java.io.FileOutputStream(file).use { out ->
+                out.write(bytes)
+                out.flush()
+                out.fd.sync()
+            }
             tmp.delete()
         }
     }

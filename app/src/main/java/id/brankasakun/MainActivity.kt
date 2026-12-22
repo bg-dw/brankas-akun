@@ -1285,9 +1285,24 @@ class MainActivity : Activity() {
             if (value.isEmpty()) return@button toast("Isi master password dulu.")
             runBusy("Membuka brankas…", {
                 val kek = VaultCrypto.deriveKey(value.toCharArray(), currentVault.masterSalt, currentVault.iterations)
-                try {
+                val key = try {
                     VaultCrypto.unwrapKey(kek, currentVault.masterWrapped, MASTER_AAD)
                 } finally { kek.fill(0) }
+                // Vault/backup lama dengan iterasi di bawah standar kini
+                // dibungkus ulang memakai salt baru + iterasi penuh.
+                if (currentVault.iterations < VaultCrypto.MASTER_ITERATIONS) {
+                    val salt = VaultCrypto.randomBytes(32)
+                    val newKek = VaultCrypto.deriveKey(
+                        value.toCharArray(), salt, VaultCrypto.MASTER_ITERATIONS
+                    )
+                    try {
+                        currentVault.masterSalt = salt
+                        currentVault.iterations = VaultCrypto.MASTER_ITERATIONS
+                        currentVault.masterWrapped = VaultCrypto.wrapKey(newKek, key, MASTER_AAD)
+                        store.writeVault(currentVault)
+                    } finally { newKek.fill(0) }
+                }
+                key
             }, { key -> unlockWithKey(key) }, { toast("Master password salah atau data rusak.") })
         }
 
