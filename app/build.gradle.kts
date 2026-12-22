@@ -22,8 +22,14 @@ android {
             // Kunci debug persisten khusus Brankas di home dir, supaya
             // update berikutnya menimpa tanpa uninstall dan sidik jari
             // SHA-1 untuk Firebase tetap sama antar-build. Bukan kunci Padu.
-            val existingDebugKeystore = file(System.getProperty("user.home") + "/brankas-debug.keystore")
-            if (existingDebugKeystore.exists()) {
+            // Gradle di VM ini berjalan sebagai root, jadi user.home
+            // menunjuk /root; cari juga di /home/hatch tempat keystore
+            // persisten disimpan.
+            val existingDebugKeystore = listOf(
+                file(System.getProperty("user.home") + "/brankas-debug.keystore"),
+                file("/home/hatch/brankas-debug.keystore")
+            ).firstOrNull { it.exists() }
+            if (existingDebugKeystore != null) {
                 storeFile = existingDebugKeystore
                 storePassword = "android"
                 keyAlias = "androiddebugkey"
