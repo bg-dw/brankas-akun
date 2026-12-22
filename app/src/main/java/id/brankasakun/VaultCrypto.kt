@@ -13,6 +13,7 @@ object VaultCrypto {
     const val MASTER_ITERATIONS = 600_000
     const val PIN_ITERATIONS = 120_000
     private const val GCM_TAG_BITS = 128
+    private val PIN_WRAP_AAD = "brankas-akun-pin-wrap-v2".toByteArray(Charsets.UTF_8)
     private val random = SecureRandom()
 
     data class Encrypted(val iv: ByteArray, val ciphertext: ByteArray)
@@ -54,6 +55,49 @@ object VaultCrypto {
 
     fun hashSecret(secret: CharArray, salt: ByteArray, iterations: Int): ByteArray =
         deriveKey(secret, salt, iterations)
+
+    /**
+     * Bungkus kunci vault dengan kunci turunan PIN (lapisan dalam PIN v2).
+     * Hasilnya masih dibungkus lagi kunci Android Keystore oleh VaultStore,
+     * sehingga file PIN saja tidak cukup dan Keystore saja tidak cukup:
+     * penyerang yang menguasai file + Keystore tetap harus menebak PIN
+     * dengan biaya PBKDF2 per tebakan. PIN yang salah terdeteksi dari
+     * kegagalan tag GCM, jadi hash PIN tidak perlu disimpan lagi.
+     *
+     * @param pin PIN 6 digit pengguna.
+     * @param salt salt acak khusus PIN.
+     * @param iterations iterasi PBKDF2 untuk turunan PIN.
+     * @param vaultKey kunci vault yang dibungkus.
+     * @return IV + ciphertext bungkusan lapisan PIN.
+     */
+    fun pinWrapKey(pin: CharArray, salt: ByteArray, iterations: Int, vaultKey: ByteArray): Encrypted {
+        val kek = deriveKey(pin, salt, iterations)
+        return try {
+            encrypt(kek, vaultKey, PIN_WRAP_AAD)
+        } finally {
+            kek.fill(0)
+        }
+    }
+
+    /**
+     * Buka bungkusan lapisan PIN; melempar pengecualian bila PIN salah.
+     *
+     * @param pin PIN yang dimasukkan pengguna.
+     * @param salt salt acak khusus PIN.
+     * @param iterations iterasi PBKDF2 untuk turunan PIN.
+     * @param encrypted IV + ciphertext dari [pinWrapKey].
+     * @return kunci vault.
+     */
+    fun pinUnwrapKey(pin: CharArray, salt: ByteArray, iterations: Int, encrypted: Encrypted): ByteArray {
+        val kek = deriveKey(pin, salt, iterations)
+        return try {
+            val key = decrypt(kek, encrypted.iv, encrypted.ciphertext, PIN_WRAP_AAD)
+            require(key.size == 32) { "Kunci vault tidak valid" }
+            key
+        } finally {
+            kek.fill(0)
+        }
+    }
 
     fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean = MessageDigest.isEqual(a, b)
 

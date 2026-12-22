@@ -46,6 +46,20 @@ class VaultCryptoTest {
     }
 
     @Test
+    fun pinWrapRoundTripAndWrongPinFails() {
+        val vaultKey = VaultCrypto.randomBytes(32)
+        val salt = VaultCrypto.randomBytes(32)
+        val wrapped = VaultCrypto.pinWrapKey("482916".toCharArray(), salt, 10_000, vaultKey)
+        assertArrayEquals(
+            vaultKey,
+            VaultCrypto.pinUnwrapKey("482916".toCharArray(), salt, 10_000, wrapped)
+        )
+        assertThrows(Exception::class.java) {
+            VaultCrypto.pinUnwrapKey("482917".toCharArray(), salt, 10_000, wrapped)
+        }
+    }
+
+    @Test
     fun generatedPasswordLength() {
         assertEquals(20, VaultCrypto.generatePassword(20).length)
     }
