@@ -1695,9 +1695,23 @@ class MainActivity : Activity() {
         }, { done() }, { toast("Gagal menyimpan: ${it.message}") })
     }
 
+    /**
+     * Salin nilai sensitif ke clipboard, ditandai sensitif di Android 13+
+     * supaya pratinjau clipboard tidak menampilkannya, dan dibersihkan
+     * sesudah 30 detik bila isinya belum diganti pengguna.
+     *
+     * @param label label klip untuk toast.
+     * @param value nilai yang disalin.
+     */
     private fun copyToClipboard(label: String, value: String) {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText(label, value))
+        val clip = ClipData.newPlainText(label, value)
+        if (Build.VERSION.SDK_INT >= 33) {
+            clip.description.extras = android.os.PersistableBundle().apply {
+                putBoolean("android.content.extra.IS_SENSITIVE", true)
+            }
+        }
+        clipboard.setPrimaryClip(clip)
         toast("$label disalin.")
         handler.postDelayed({
             val current = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
@@ -1727,7 +1741,7 @@ class MainActivity : Activity() {
     // ---------- Backup export/import/share ----------
     private fun startExport() {
         if (!store.exists()) return toast("Brankas belum dibuat.")
-        suppressAutoLockUntil = System.currentTimeMillis() + 10 * 60 * 1000
+        suppressAutoLockUntil = System.currentTimeMillis() + 3 * 60 * 1000
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "application/octet-stream"
@@ -1737,7 +1751,7 @@ class MainActivity : Activity() {
     }
 
     private fun startImport() {
-        suppressAutoLockUntil = System.currentTimeMillis() + 10 * 60 * 1000
+        suppressAutoLockUntil = System.currentTimeMillis() + 3 * 60 * 1000
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
@@ -1752,7 +1766,7 @@ class MainActivity : Activity() {
             val file = File(dir, "backup.brankasbackup")
             file.writeBytes(store.readVaultBytes())
             val uri = Uri.parse("content://id.brankasakun.fileprovider/backup.brankasbackup")
-            suppressAutoLockUntil = System.currentTimeMillis() + 10 * 60 * 1000
+            suppressAutoLockUntil = System.currentTimeMillis() + 3 * 60 * 1000
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "application/octet-stream"
                 putExtra(Intent.EXTRA_STREAM, uri)
