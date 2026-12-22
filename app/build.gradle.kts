@@ -12,8 +12,8 @@ android {
         applicationId = "id.brankasakun"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.2.6"
+        versionCode = 12
+        versionName = "1.2.7"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -65,6 +65,8 @@ dependencies {
     // Explicit: already resolved transitively at 1.8.0; used for compat
     // window-insets handling so startup avoids direct API 30+ references.
     implementation("androidx.core:core:1.8.0")
+    // Daftar akun daur-ulang baris (RecyclerView) supaya 10.000+ akun lancar.
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.credentials:credentials:1.3.0")
     implementation("androidx.credentials:credentials-play-services-auth:1.3.0")
     implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")

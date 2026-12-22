@@ -46,6 +46,9 @@ import androidx.credentials.exceptions.ClearCredentialException
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.NoCredentialException
+import androidx.recyclerview.widget.DiffUtil
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.auth.FirebaseAuth
@@ -68,6 +71,16 @@ class MainActivity : Activity() {
     private var vaultKey: ByteArray? = null
     private var accounts: MutableList<AccountItem> = mutableListOf()
     private var searchQuery: String = ""
+    // Indeks pencarian ternormalisasi, dibangun sekali per perubahan data
+    // di thread latar; null berarti perlu dibangun ulang. Dibuang saat
+    // brankas dikunci (clearSecrets) supaya tidak ada sisa data terbaca.
+    @Volatile private var searchIndex: AccountSearchIndex? = null
+    // Naik tiap pencarian baru; hasil generasi lama dibuang, tidak ditampilkan.
+    private var searchGeneration = 0
+    private var searchDebounce: Runnable? = null
+    // Keadaan gulir daftar akun yang dipulihkan sesudah ganti tema.
+    private var pendingListState: android.os.Parcelable? = null
+    private var themeAnimating = false
     private var lastInteractionAt = System.currentTimeMillis()
     private var pausedAt: Long = 0
     private var suppressAutoLockUntil: Long = 0
@@ -484,13 +497,84 @@ class MainActivity : Activity() {
         if (view is ViewGroup) for (i in 0 until view.childCount) restoreInputs(view.getChildAt(i), values)
     }
 
-    private fun toggleDarkMode() {
+    /**
+     * Ganti tema gelap/terang dengan circular reveal dari tombol switch:
+     * tampilan lama difoto (snapshot bitmap), tema baru dirender di
+     * bawahnya, lalu foto lama menyusut melingkar dari posisi tombol
+     * sehingga tema baru terlihat menyebar ke seluruh layar (±400 ms).
+     * Keadaan layar dipertahankan: isi input dipulihkan, posisi gulir
+     * daftar akun disimpan/dipulihkan, brankas tetap terbuka. Bila
+     * snapshot gagal, jatuh ke ganti tema langsung seperti sebelumnya.
+     *
+     * @param from tombol switch tema, pusat lingkaran reveal.
+     */
+    private fun toggleDarkMode(from: View? = null) {
+        if (themeAnimating) return
+        val root = currentRoot
+        val decor = window.decorView as? ViewGroup
+        val snapshot = if (root != null && root.width > 0 && root.height > 0) {
+            runCatching {
+                android.graphics.Bitmap.createBitmap(
+                    root.width, root.height, android.graphics.Bitmap.Config.ARGB_8888
+                ).also { root.draw(android.graphics.Canvas(it)) }
+            }.getOrNull()
+        } else null
+
+        // Simpan keadaan yang harus selamat melewati render ulang.
         val saved = mutableListOf<Pair<String, String>>()
-        collectInputs(currentRoot, saved)
+        collectInputs(root, saved)
+        (root?.findViewWithTag<RecyclerView>(TAG_ACCOUNT_LIST)?.layoutManager
+            as? LinearLayoutManager)?.let { pendingListState = it.onSaveInstanceState() }
+
         darkMode = !darkMode
         getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_DARK, darkMode).apply()
         currentScreen?.invoke()
         restoreInputs(currentRoot, saved)
+
+        if (snapshot == null || decor == null || from == null) {
+            snapshot?.recycle()
+            return
+        }
+        val overlay = android.widget.ImageView(this).apply {
+            setImageBitmap(snapshot)
+            scaleType = android.widget.ImageView.ScaleType.FIT_XY
+            isClickable = true
+        }
+        decor.addView(
+            overlay,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        val location = IntArray(2)
+        from.getLocationInWindow(location)
+        val cx = location[0] + from.width / 2
+        val cy = location[1] + from.height / 2
+        val endRadius = kotlin.math.hypot(
+            maxOf(cx, decor.width - cx).toDouble(),
+            maxOf(cy, decor.height - cy).toDouble()
+        ).toFloat()
+        themeAnimating = true
+        val animator = android.view.ViewAnimationUtils.createCircularReveal(
+            overlay, cx, cy, endRadius, 0f
+        ).apply {
+            duration = 400
+            interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                /** Lepas overlay dan bebaskan bitmap sesudah animasi. */
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    decor.removeView(overlay)
+                    snapshot.recycle()
+                    themeAnimating = false
+                }
+
+                /** Sama seperti selesai, bila animasi dibatalkan sistem. */
+                override fun onAnimationCancel(animation: android.animation.Animator) {
+                    decor.removeView(overlay)
+                    snapshot.recycle()
+                    themeAnimating = false
+                }
+            })
+        }
+        overlay.post { animator.start() }
     }
 
     private fun themeToggle(): View {
@@ -501,7 +585,7 @@ class MainActivity : Activity() {
             elevation = dp(3).toFloat()
             isClickable = true; isFocusable = true
             contentDescription = if (darkMode) "Mode terang" else "Mode gelap"
-            setOnClickListener { toggleDarkMode() }
+            setOnClickListener { toggleDarkMode(it) }
         }
         box.addView(IconView(this, if (darkMode) "sun" else "moon", palette.text).apply {
             layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
@@ -563,16 +647,25 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun root(hasBottomNav: Boolean = false): Pair<View, LinearLayout> {
+    /**
+     * Akar layar: bingkai + dekorasi + kolom konten dengan padding inset.
+     *
+     * @param hasBottomNav true bila layar memakai navigasi bawah melayang.
+     * @param scrollable true membungkus konten ScrollView; false membuat
+     *   kolom setinggi layar supaya RecyclerView di dalamnya mendaur ulang
+     *   baris (di dalam ScrollView semua baris terukur sekaligus = berat).
+     * @return pasangan bingkai akar dan kolom konten.
+     */
+    private fun root(hasBottomNav: Boolean = false, scrollable: Boolean = true): Pair<View, LinearLayout> {
         val frame = FrameLayout(this).apply { setBackgroundColor(palette.bg) }
         frame.addView(
             DecorView(this, palette),
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
-        val scroll = ScrollView(this).apply {
+        val scroll = if (scrollable) ScrollView(this).apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_NEVER
-        }
+        } else null
         val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
         val sidePad = if (widthDp > 600) ((widthDp - 520) / 2).toInt().coerceAtLeast(24) else 24
         val layout = LinearLayout(this).apply {
@@ -605,14 +698,21 @@ class MainActivity : Activity() {
             }
             insets
         }
-        scroll.addView(
-            layout,
-            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        )
-        frame.addView(
-            scroll,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        )
+        if (scroll != null) {
+            scroll.addView(
+                layout,
+                ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+            frame.addView(
+                scroll,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            )
+        } else {
+            frame.addView(
+                layout,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            )
+        }
         return frame to layout
     }
 
@@ -1000,8 +1100,15 @@ class MainActivity : Activity() {
         frame.addView(bar)
     }
 
-    private fun rootWithNav(active: String): Pair<View, LinearLayout> {
-        val (frame, layout) = root(hasBottomNav = true)
+    /**
+     * Akar layar ber-navigasi bawah.
+     *
+     * @param active tab aktif untuk penanda navigasi.
+     * @param scrollable diteruskan ke [root]; false untuk tab Brankas.
+     * @return pasangan bingkai akar dan kolom konten.
+     */
+    private fun rootWithNav(active: String, scrollable: Boolean = true): Pair<View, LinearLayout> {
+        val (frame, layout) = root(hasBottomNav = true, scrollable = scrollable)
         bottomNav(frame as FrameLayout, active)
         return frame to layout
     }
@@ -1406,7 +1513,9 @@ class MainActivity : Activity() {
         if (vaultKey == null) return showUnlock()
         // "keamanan" was the pre-1.2.1 id of the Setting tab.
         currentTab = if (tab == "keamanan") "setting" else tab
-        val (rootView, layout) = rootWithNav(currentTab)
+        // Tab Brankas tidak di-scroll luar: daftar akunnya RecyclerView
+        // yang mendaur ulang baris, jadi kolomnya harus setinggi layar.
+        val (rootView, layout) = rootWithNav(currentTab, scrollable = currentTab != "brankas")
         header(layout)
         when (currentTab) {
             "backup" -> showBackupTab(layout)
@@ -1426,119 +1535,331 @@ class MainActivity : Activity() {
         layout.addView(body(subtitle))
     }
 
+    /**
+     * Tab Brankas: judul, pencarian, tombol tambah, dan daftar akun
+     * RecyclerView yang mendaur ulang baris — hanya baris terlihat yang
+     * dibuat/di-bind, jadi 10.000+ akun tetap ringan. Pencarian berjalan
+     * di thread latar dengan debounce; hasil basi dibuang.
+     *
+     * @param layout kolom konten akar layar (tidak di-scroll luar).
+     */
     private fun showVaultTab(layout: LinearLayout) {
         tabTitle(layout, "Brankas", "${accounts.size} akun tersimpan")
         val search = input(layout, "Cari akun", searchQuery, icon = "search")
         button(layout, "＋  Tambah akun") { showAccountForm(null) }
-        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        layout.addView(listContainer)
-        fun renderList() {
-            listContainer.removeAllViews()
-            val q = searchQuery.trim().lowercase()
-            val filtered = accounts.filter {
-                q.isEmpty() || it.service.lowercase().contains(q) || it.username.lowercase().contains(q) ||
-                    it.category.lowercase().contains(q) || it.url.lowercase().contains(q)
-            }.sortedBy { it.service.lowercase() }
-            if (filtered.isEmpty()) {
-                val empty = card(listContainer)
-                empty.addView(TextView(this).apply {
-                    text = if (accounts.isEmpty()) "Belum ada akun" else "Tidak ditemukan"
-                    textSize = 17f; typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(palette.text); gravity = Gravity.CENTER
-                    setPadding(0, dp(14), 0, dp(14))
-                })
+        val emptyLabel = TextView(this).apply {
+            textSize = 17f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.text); gravity = Gravity.CENTER
+            setPadding(0, dp(28), 0, dp(28))
+            visibility = View.GONE
+        }
+        layout.addView(emptyLabel)
+        val adapter = AccountAdapter()
+        val recycler = RecyclerView(this).apply {
+            tag = TAG_ACCOUNT_LIST
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            this.adapter = adapter
+            overScrollMode = View.OVER_SCROLL_NEVER
+            setHasFixedSize(false)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        }
+        layout.addView(recycler)
+
+        /**
+         * Jalankan pencarian [searchQuery] di thread latar lalu tampilkan
+         * hasilnya bila masih generasi terbaru.
+         *
+         * @param debounce true menunggu jeda ketik 150 ms dulu.
+         */
+        fun submitSearch(debounce: Boolean) {
+            searchDebounce?.let { handler.removeCallbacks(it) }
+            val generation = ++searchGeneration
+            val query = searchQuery
+            val snapshot = ArrayList(accounts)
+            val task = Runnable {
+                executor.execute {
+                    val index = searchIndex ?: AccountSearchIndex(snapshot).also { searchIndex = it }
+                    val results = index.search(query)
+                    val diff = DiffUtil.calculateDiff(AccountDiff(adapter.items, results))
+                    handler.post {
+                        if (generation != searchGeneration) return@post
+                        adapter.applyResults(results, diff)
+                        emptyLabel.text = if (accounts.isEmpty()) "Belum ada akun" else "Tidak ditemukan"
+                        emptyLabel.visibility = if (results.isEmpty()) View.VISIBLE else View.GONE
+                        recycler.visibility = if (results.isEmpty()) View.GONE else View.VISIBLE
+                        pendingListState?.let { state ->
+                            (recycler.layoutManager as? LinearLayoutManager)?.onRestoreInstanceState(state)
+                            pendingListState = null
+                        }
+                    }
+                }
             }
-            filtered.forEach { account ->
-                val c = card(listContainer)
-                val topRow = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                }
-                topRow.addView(TextView(this).apply {
-                    text = account.service.trim().firstOrNull()?.uppercase() ?: "?"
-                    textSize = 20f; typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(Color.WHITE); gravity = Gravity.CENTER
-                    background = gradient(18)
-                    layoutParams = LinearLayout.LayoutParams(dp(52), dp(52)).apply { rightMargin = dp(14) }
-                })
-                val names = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                names.addView(TextView(this).apply {
-                    text = account.service
-                    textSize = 19f; typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(palette.text)
-                })
-                names.addView(TextView(this).apply {
-                    text = account.username
-                    textSize = 14f; setTextColor(palette.muted)
-                })
-                topRow.addView(names)
-                if (account.category.isNotBlank()) {
-                    topRow.addView(TextView(this).apply {
-                        text = account.category
-                        textSize = 12f; typeface = Typeface.DEFAULT_BOLD
-                        setTextColor(palette.accent)
-                        background = rounded(palette.chip, 14)
-                        setPadding(dp(10), dp(5), dp(10), dp(5))
-                    })
-                }
-                c.addView(topRow)
-                if (account.url.isNotBlank()) c.addView(body(account.url))
-                if (account.note.isNotBlank()) c.addView(body(account.note))
-
-                var visible = false
-                val passRow = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                    background = rounded(palette.surfaceAlt, 18)
-                    setPadding(dp(16), dp(4), dp(6), dp(4))
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { topMargin = dp(12); bottomMargin = dp(12) }
-                    minimumHeight = dp(52)
-                }
-                val passwordText = TextView(this).apply {
-                    text = "••••••••"
-                    textSize = 16f; setTextColor(palette.text)
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                passRow.addView(passwordText)
-                val eyeBox = FrameLayout(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
-                    isClickable = true; isFocusable = true
-                    contentDescription = "Tampilkan atau sembunyikan password ${account.service}"
-                }
-                fun renderEye() {
-                    eyeBox.removeAllViews()
-                    eyeBox.addView(IconView(this, if (visible) "eye" else "eyeOff", palette.muted).apply {
-                        layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
-                    })
-                }
-                renderEye()
-                eyeBox.setOnClickListener {
-                    visible = !visible
-                    passwordText.text = if (visible) account.password else "••••••••"
-                    renderEye()
-                }
-                passRow.addView(eyeBox)
-                c.addView(passRow)
-
-                val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                iconAction(actions, "Username", "user") { copyToClipboard("Username", account.username) }
-                iconAction(actions, "Password", "key") { copyToClipboard("Password", account.password) }
-                iconAction(actions, "Edit", "edit") { showAccountForm(account) }
-                iconAction(actions, "Hapus", "trash", danger = true) { confirmDelete(account) }
-                c.addView(actions)
+            if (debounce) {
+                searchDebounce = task
+                handler.postDelayed(task, 150)
+            } else {
+                task.run()
             }
         }
+
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                searchQuery = s?.toString() ?: ""; renderList()
+                val value = s?.toString() ?: ""
+                if (value == searchQuery) return
+                searchQuery = value
+                submitSearch(debounce = true)
             }
             override fun afterTextChanged(s: Editable?) {}
         })
-        renderList()
+        submitSearch(debounce = false)
+    }
+
+    /**
+     * Pembanding DiffUtil daftar akun: identitas dari id, isi dari field
+     * yang tampil, supaya pembaruan daftar hanya menyentuh baris berubah.
+     *
+     * @param old daftar yang sedang tampil.
+     * @param new daftar hasil pencarian terbaru.
+     */
+    private class AccountDiff(
+        private val old: List<AccountItem>,
+        private val new: List<AccountItem>
+    ) : DiffUtil.Callback() {
+        /** @return jumlah baris lama. */
+        override fun getOldListSize(): Int = old.size
+
+        /** @return jumlah baris baru. */
+        override fun getNewListSize(): Int = new.size
+
+        /**
+         * @param oldPos posisi di daftar lama.
+         * @param newPos posisi di daftar baru.
+         * @return true bila akun yang sama.
+         */
+        override fun areItemsTheSame(oldPos: Int, newPos: Int): Boolean =
+            old[oldPos].id == new[newPos].id
+
+        /**
+         * @param oldPos posisi di daftar lama.
+         * @param newPos posisi di daftar baru.
+         * @return true bila isi tampilnya sama persis.
+         */
+        override fun areContentsTheSame(oldPos: Int, newPos: Int): Boolean {
+            val a = old[oldPos]; val b = new[newPos]
+            return a.service == b.service && a.username == b.username && a.password == b.password &&
+                a.category == b.category && a.url == b.url && a.note == b.note
+        }
+    }
+
+    /**
+     * Adapter daftar akun dengan daur ulang baris. Hierarki view kartu
+     * dibangun sekali per ViewHolder; bind hanya mengisi teks/visibilitas,
+     * tanpa membuat drawable/ikon baru per baris per gulir.
+     */
+    private inner class AccountAdapter : RecyclerView.Adapter<AccountAdapter.Holder>() {
+
+        /** Daftar yang sedang tampil. */
+        var items: List<AccountItem> = emptyList()
+            private set
+
+        /**
+         * Terapkan hasil pencarian + diff yang sudah dihitung di latar.
+         *
+         * @param results daftar baru.
+         * @param diff hasil DiffUtil dari daftar lama ke [results].
+         */
+        fun applyResults(results: List<AccountItem>, diff: DiffUtil.DiffResult) {
+            items = results
+            diff.dispatchUpdatesTo(this)
+        }
+
+        /** @return jumlah baris tampil. */
+        override fun getItemCount(): Int = items.size
+
+        /**
+         * Buat ViewHolder kartu akun baru (hanya sebanyak baris terlihat
+         * ditambah cadangan daur ulang RecyclerView).
+         *
+         * @param parent RecyclerView induk.
+         * @param viewType tidak dipakai, satu jenis baris.
+         * @return holder siap bind.
+         */
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder = Holder(buildCard())
+
+        /**
+         * Isi holder posisi [position] dengan data akunnya.
+         *
+         * @param holder holder yang didaur ulang.
+         * @param position posisi akun di [items].
+         */
+        override fun onBindViewHolder(holder: Holder, position: Int) = holder.bind(items[position])
+
+        /**
+         * Bangun hierarki view satu kartu akun, sekali per holder.
+         *
+         * @return akar kartu.
+         */
+        private fun buildCard(): View {
+            val c = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(18), dp(20), dp(18))
+                background = rounded(palette.surface, 26, palette.border)
+                elevation = dp(3).toFloat()
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8); bottomMargin = dp(10) }
+            }
+            val topRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            }
+            topRow.addView(TextView(this@MainActivity).apply {
+                tag = TAG_AVATAR
+                textSize = 20f; typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE); gravity = Gravity.CENTER
+                background = gradient(18)
+                layoutParams = LinearLayout.LayoutParams(dp(52), dp(52)).apply { rightMargin = dp(14) }
+            })
+            val names = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            names.addView(TextView(this@MainActivity).apply {
+                tag = TAG_SERVICE
+                textSize = 19f; typeface = Typeface.DEFAULT_BOLD
+                setTextColor(palette.text)
+            })
+            names.addView(TextView(this@MainActivity).apply {
+                tag = TAG_USERNAME
+                textSize = 14f; setTextColor(palette.muted)
+            })
+            topRow.addView(names)
+            topRow.addView(TextView(this@MainActivity).apply {
+                tag = TAG_CATEGORY
+                textSize = 12f; typeface = Typeface.DEFAULT_BOLD
+                setTextColor(palette.accent)
+                background = rounded(palette.chip, 14)
+                setPadding(dp(10), dp(5), dp(10), dp(5))
+            })
+            c.addView(topRow)
+            c.addView(body("").apply { tag = TAG_URL })
+            c.addView(body("").apply { tag = TAG_NOTE })
+
+            val passRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                background = rounded(palette.surfaceAlt, 18)
+                setPadding(dp(16), dp(4), dp(6), dp(4))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(12); bottomMargin = dp(12) }
+                minimumHeight = dp(52)
+            }
+            passRow.addView(TextView(this@MainActivity).apply {
+                tag = TAG_PASSWORD
+                text = "••••••••"
+                textSize = 16f; setTextColor(palette.text)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            val eyeBox = FrameLayout(this@MainActivity).apply {
+                tag = TAG_EYE_BOX
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                isClickable = true; isFocusable = true
+            }
+            eyeBox.addView(IconView(this@MainActivity, "eye", palette.muted).apply {
+                tag = TAG_EYE_ON
+                layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+                visibility = View.GONE
+            })
+            eyeBox.addView(IconView(this@MainActivity, "eyeOff", palette.muted).apply {
+                tag = TAG_EYE_OFF
+                layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+            })
+            passRow.addView(eyeBox)
+            c.addView(passRow)
+
+            val actions = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            iconAction(actions, "Username", "user") {}
+            actions.getChildAt(actions.childCount - 1).tag = TAG_COPY_USER
+            iconAction(actions, "Password", "key") {}
+            actions.getChildAt(actions.childCount - 1).tag = TAG_COPY_PASS
+            iconAction(actions, "Edit", "edit") {}
+            actions.getChildAt(actions.childCount - 1).tag = TAG_EDIT
+            iconAction(actions, "Hapus", "trash", danger = true) {}
+            actions.getChildAt(actions.childCount - 1).tag = TAG_DELETE
+            c.addView(actions)
+            return c
+        }
+
+        /** Satu kartu akun yang didaur ulang antar-akun saat digulir. */
+        inner class Holder(card: View) : RecyclerView.ViewHolder(card) {
+            /** Akun yang sedang ditampilkan holder ini. */
+            var account: AccountItem? = null
+            private var passwordVisible = false
+
+            private val avatar: TextView = itemView.findViewWithTag(TAG_AVATAR)
+            private val serviceText: TextView = itemView.findViewWithTag(TAG_SERVICE)
+            private val usernameText: TextView = itemView.findViewWithTag(TAG_USERNAME)
+            private val categoryText: TextView = itemView.findViewWithTag(TAG_CATEGORY)
+            private val urlText: TextView = itemView.findViewWithTag(TAG_URL)
+            private val noteText: TextView = itemView.findViewWithTag(TAG_NOTE)
+            private val passwordText: TextView = itemView.findViewWithTag(TAG_PASSWORD)
+            private val eyeOn: View = itemView.findViewWithTag(TAG_EYE_ON)
+            private val eyeOff: View = itemView.findViewWithTag(TAG_EYE_OFF)
+
+            init {
+                itemView.findViewWithTag<View>(TAG_EYE_BOX).setOnClickListener {
+                    passwordVisible = !passwordVisible
+                    renderPassword()
+                }
+                itemView.findViewWithTag<View>(TAG_COPY_USER).setOnClickListener {
+                    account?.let { copyToClipboard("Username", it.username) }
+                }
+                itemView.findViewWithTag<View>(TAG_COPY_PASS).setOnClickListener {
+                    account?.let { copyToClipboard("Password", it.password) }
+                }
+                itemView.findViewWithTag<View>(TAG_EDIT).setOnClickListener {
+                    account?.let { showAccountForm(it) }
+                }
+                itemView.findViewWithTag<View>(TAG_DELETE).setOnClickListener {
+                    account?.let { confirmDelete(it) }
+                }
+            }
+
+            /**
+             * Tampilkan [item] di kartu ini; password selalu mulai
+             * tersembunyi setiap bind supaya daur ulang tidak membocorkan
+             * password akun sebelumnya.
+             *
+             * @param item akun yang ditampilkan.
+             */
+            fun bind(item: AccountItem) {
+                account = item
+                passwordVisible = false
+                avatar.text = item.service.trim().firstOrNull()?.uppercase() ?: "?"
+                serviceText.text = item.service
+                usernameText.text = item.username
+                categoryText.text = item.category
+                categoryText.visibility = if (item.category.isBlank()) View.GONE else View.VISIBLE
+                urlText.text = item.url
+                urlText.visibility = if (item.url.isBlank()) View.GONE else View.VISIBLE
+                noteText.text = item.note
+                noteText.visibility = if (item.note.isBlank()) View.GONE else View.VISIBLE
+                itemView.findViewWithTag<View>(TAG_EYE_BOX).contentDescription =
+                    "Tampilkan atau sembunyikan password ${item.service}"
+                renderPassword()
+            }
+
+            /** Gambar ulang baris password sesuai keadaan terlihat/tidak. */
+            private fun renderPassword() {
+                passwordText.text = if (passwordVisible) account?.password ?: "" else "••••••••"
+                eyeOn.visibility = if (passwordVisible) View.VISIBLE else View.GONE
+                eyeOff.visibility = if (passwordVisible) View.GONE else View.VISIBLE
+            }
+
+
+        }
     }
 
     private fun showBackupTab(layout: LinearLayout) {
@@ -1693,7 +2014,14 @@ class MainActivity : Activity() {
             }.show()
     }
 
+    /**
+     * Simpan daftar akun terenkripsi; indeks pencarian dibuang supaya
+     * dibangun ulang dari data terbaru pada pencarian berikutnya.
+     *
+     * @param done dipanggil di thread utama sesudah tersimpan.
+     */
     private fun saveAccounts(done: () -> Unit) {
+        searchIndex = null
         val currentVault = vault ?: return
         val key = vaultKey ?: return
         runBusy("Menyimpan…", {
@@ -1735,7 +2063,10 @@ class MainActivity : Activity() {
         routeAfterGoogleSession(message)
     }
 
+    /** Buang kunci, akun terbaca, dan indeks pencarian dari memori. */
     private fun clearSecrets() {
+        searchIndex = null
+        searchGeneration++
         vaultKey?.fill(0); vaultKey = null
         accounts.forEach { it.password = ""; it.note = "" }
         accounts = mutableListOf()
@@ -2067,5 +2398,20 @@ class MainActivity : Activity() {
         private const val BOTTOM_NAV_HEIGHT_DP = 72
         private const val BOTTOM_NAV_MARGIN_DP = 12
         private const val TAG_BOTTOM_NAV = "brankas_bottom_nav"
+        private const val TAG_ACCOUNT_LIST = "brankas_account_list"
+        private const val TAG_AVATAR = "akun_avatar"
+        private const val TAG_SERVICE = "akun_layanan"
+        private const val TAG_USERNAME = "akun_username"
+        private const val TAG_CATEGORY = "akun_kategori"
+        private const val TAG_URL = "akun_url"
+        private const val TAG_NOTE = "akun_catatan"
+        private const val TAG_PASSWORD = "akun_password"
+        private const val TAG_EYE_BOX = "akun_mata"
+        private const val TAG_EYE_ON = "akun_mata_terbuka"
+        private const val TAG_EYE_OFF = "akun_mata_tertutup"
+        private const val TAG_COPY_USER = "akun_salin_username"
+        private const val TAG_COPY_PASS = "akun_salin_password"
+        private const val TAG_EDIT = "akun_edit"
+        private const val TAG_DELETE = "akun_hapus"
     }
 }
