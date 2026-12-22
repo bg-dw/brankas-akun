@@ -63,4 +63,6 @@ dependencies {
     implementation("androidx.credentials:credentials-play-services-auth:1.3.0")
     implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")
     testImplementation("junit:junit:4.13.2")
+    // org.json asli untuk unit test JVM (stub Android melempar pengecualian).
+    testImplementation("org.json:json:20240303")
 }

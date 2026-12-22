@@ -1324,6 +1324,7 @@ class MainActivity : Activity() {
             lastInteractionAt = System.currentTimeMillis()
             BackupJobService.schedule(this)
             showHome()
+            maybeAutoCheckUpdate()
         }, {
             key.fill(0)
             toast("Brankas tidak dapat dibuka.")
@@ -1583,6 +1584,10 @@ class MainActivity : Activity() {
                 "Vault AES-256-GCM. Master password PBKDF2-HMAC-SHA256 ${VaultCrypto.MASTER_ITERATIONS} iterasi. PIN dilindungi Android Keystore."
             )
         }
+        menuRow(
+            layout, "import", "Pembaruan",
+            "Versi ${currentVersionName(this)} (${currentVersionCode(this)})"
+        ) { checkUpdate(manual = true) }
         menuRow(layout, "user", "Keluar Google", "Brankas ikut terkunci") { signOutGoogle() }
         menuRow(layout, "lock", "Kunci sekarang", danger = true) { lockVault("Brankas dikunci.") }
     }
@@ -1765,7 +1770,7 @@ class MainActivity : Activity() {
             val dir = File(cacheDir, "shared").apply { mkdirs() }
             val file = File(dir, "backup.brankasbackup")
             file.writeBytes(store.readVaultBytes())
-            val uri = Uri.parse("content://id.brankasakun.fileprovider/backup.brankasbackup")
+            val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
             suppressAutoLockUntil = System.currentTimeMillis() + 3 * 60 * 1000
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "application/octet-stream"
@@ -1885,6 +1890,86 @@ class MainActivity : Activity() {
         setScreen(rootView) { showImportPin() }
     }
 
+    /**
+     * Cek update otomatis paling sering sekali per 6 jam sesudah brankas
+     * terbuka; diam saja bila tidak ada update atau sumber tidak terjangkau.
+     */
+    private fun maybeAutoCheckUpdate() {
+        val prefs = getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+        val last = prefs.getLong(KEY_LAST_UPDATE_CHECK, 0L)
+        if (System.currentTimeMillis() - last < 6 * 60 * 60 * 1000L) return
+        prefs.edit().putLong(KEY_LAST_UPDATE_CHECK, System.currentTimeMillis()).apply()
+        executor.execute {
+            val update = runCatching { checkForUpdate(this) }.getOrNull()
+            if (update != null) handler.post { if (vaultKey != null) offerUpdate(update) }
+        }
+    }
+
+    /**
+     * Cek update atas permintaan pengguna dari menu Setting.
+     *
+     * @param manual true bila dipicu ketukan pengguna (hasil selalu dilaporkan).
+     */
+    private fun checkUpdate(manual: Boolean) {
+        runBusy("Memeriksa pembaruan…", {
+            checkForUpdate(this)
+        }, { update ->
+            if (update == null) {
+                if (manual) toast("Sudah versi terbaru (${currentVersionName(this)}).")
+            } else {
+                offerUpdate(update)
+            }
+        }, {
+            if (manual) toast("Gagal memeriksa pembaruan. Periksa internet.")
+        })
+    }
+
+    /**
+     * Tawarkan update yang ditemukan; pengguna memilih unduh+pasang atau nanti.
+     *
+     * @param update rilis lebih baru yang ditemukan.
+     */
+    private fun offerUpdate(update: AppUpdate) {
+        if (isFinishing || isDestroyed) return
+        val notes = update.changelog.lineSequence()
+            .filterNot { it.startsWith("versionCode:") || it.startsWith("sha256:") }
+            .joinToString("\n").trim().take(600)
+        dialogBuilder()
+            .setTitle("Pembaruan ${update.versionName} tersedia")
+            .setMessage(notes.ifBlank { "Versi baru Brankas Akun siap diunduh." })
+            .setNegativeButton("Nanti saja", null)
+            .setPositiveButton("Unduh & pasang") { _, _ -> downloadAndInstall(update) }
+            .show()
+    }
+
+    /**
+     * Unduh APK update lalu luncurkan pemasang sistem; bila izin pasang
+     * dari sumber ini belum diberikan, arahkan ke pengaturan Android.
+     *
+     * @param update rilis yang akan dipasang.
+     */
+    private fun downloadAndInstall(update: AppUpdate) {
+        if (!canInstallPackages(this)) {
+            toast("Izinkan Brankas Akun memasang aplikasi, lalu coba lagi.")
+            runCatching {
+                startActivity(
+                    Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            }
+            return
+        }
+        suppressAutoLockUntil = System.currentTimeMillis() + 3 * 60 * 1000
+        runBusy("Mengunduh pembaruan ${update.versionName}…", {
+            downloadUpdateApk(this, update)
+        }, { apk ->
+            runCatching { installUpdateApk(this, apk) }
+                .onFailure { toast("Gagal membuka pemasang: ${it.message}") }
+        }, { toast("Unduhan gagal: ${it.message}") })
+    }
+
     private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
@@ -1899,6 +1984,7 @@ class MainActivity : Activity() {
         private const val REQUEST_NOTIFICATIONS = 1003
         private const val UI_PREFS = "ui_prefs"
         private const val KEY_DARK = "dark_mode"
+        private const val KEY_LAST_UPDATE_CHECK = "last_update_check"
         // Extra breathing room below the status bar on every screen.
         private const val CONTENT_TOP_EXTRA_DP = 18
         private const val BOTTOM_NAV_HEIGHT_DP = 72
