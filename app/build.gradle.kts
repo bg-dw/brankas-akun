@@ -12,16 +12,17 @@ android {
         applicationId = "id.brankasakun"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.2.3"
+        versionCode = 9
+        versionName = "1.2.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
         getByName("debug") {
-            // Reuse the existing debug key in the Muse workspace so the
-            // Firebase SHA-1 fingerprint stays stable across rebuilds.
-            val existingDebugKeystore = file("../../.toolchains/brankas-debug.keystore")
+            // Kunci debug persisten khusus Brankas di home dir, supaya
+            // update berikutnya menimpa tanpa uninstall dan sidik jari
+            // SHA-1 untuk Firebase tetap sama antar-build. Bukan kunci Padu.
+            val existingDebugKeystore = file(System.getProperty("user.home") + "/brankas-debug.keystore")
             if (existingDebugKeystore.exists()) {
                 storeFile = existingDebugKeystore
                 storePassword = "android"
@@ -35,7 +36,8 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
