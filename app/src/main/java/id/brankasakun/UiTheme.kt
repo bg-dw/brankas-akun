@@ -1,14 +1,18 @@
 package id.brankasakun
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.graphics.Shader
 import android.view.View
+import android.widget.ImageView
 import kotlin.math.min
 
 /** Clean blue/white palette inspired by the user's reference, plus a navy dark variant. */
@@ -367,5 +371,62 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
             }
             else -> canvas.drawCircle(x(0.5f), y(0.5f), s * 0.30f, stroke)
         }
+    }
+}
+
+/**
+ * Overlay foto tampilan tema lama yang dihapus melingkar membesar dari
+ * satu titik (tombol switch tema di kanan atas), sehingga tema baru di
+ * bawahnya terlihat menyebar dari titik itu ke seluruh layar. Penghapusan
+ * memakai lingkaran tembus pandang (PorterDuff CLEAR) pada salinan bitmap
+ * yang bisa diubah; cara ini arahnya benar-benar dari titik asal,
+ * berbeda dengan circular reveal biasa pada overlay lama yang justru
+ * memperlihatkan tema baru dari sudut terjauh lebih dulu.
+ *
+ * @param context konteks activity pemilik overlay.
+ * @param snapshot foto tampilan lama; kepemilikannya pindah ke overlay
+ *   ini dan dibebaskan lewat [release].
+ */
+class ThemeRevealOverlay(context: Context, snapshot: Bitmap) : ImageView(context) {
+    private val bitmap: Bitmap =
+        snapshot.copy(Bitmap.Config.ARGB_8888, true) ?: snapshot
+    private val bitmapCanvas = Canvas(bitmap)
+    private val eraser = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+    }
+
+    init {
+        if (bitmap !== snapshot) snapshot.recycle()
+        setImageBitmap(bitmap)
+        scaleType = ScaleType.FIT_XY
+        isClickable = true
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    /**
+     * Hapus lingkaran berjari-jari [radiusPx] berpusat di titik asal
+     * animasi; koordinat dalam piksel overlay dipetakan ke piksel bitmap.
+     *
+     * @param centerXPx titik asal x dalam koordinat overlay.
+     * @param centerYPx titik asal y dalam koordinat overlay.
+     * @param radiusPx jari-jari lingkaran penghapus saat ini.
+     */
+    fun eraseCircle(centerXPx: Float, centerYPx: Float, radiusPx: Float) {
+        if (width <= 0 || height <= 0 || radiusPx <= 0f) return
+        val scaleX = bitmap.width.toFloat() / width
+        val scaleY = bitmap.height.toFloat() / height
+        bitmapCanvas.drawCircle(
+            centerXPx * scaleX,
+            centerYPx * scaleY,
+            radiusPx * maxOf(scaleX, scaleY),
+            eraser
+        )
+        invalidate()
+    }
+
+    /** Bebaskan bitmap overlay sesudah animasi selesai/dibatalkan. */
+    fun release() {
+        setImageBitmap(null)
+        if (!bitmap.isRecycled) bitmap.recycle()
     }
 }

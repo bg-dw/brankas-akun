@@ -93,6 +93,10 @@ class MainActivity : Activity() {
     private var lastHandledPendingTask: Any? = null
     private var darkMode = false
     private val palette: Palette get() = Palette.of(darkMode)
+    // Ukuran elemen terpilih dan densityDpi bawaan perangkat sebelum
+    // diskalakan; skala selalu dihitung dari nilai bawaan ini.
+    private var elementSize = ElementSize.BESAR
+    private var baseDensityDpi = 0
     private var currentRoot: View? = null
     private var currentScreen: (() -> Unit)? = null
     private var currentTab: String = "brankas"
@@ -134,7 +138,13 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        darkMode = getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_DARK, false)
+        val uiPrefs = getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+        darkMode = uiPrefs.getBoolean(KEY_DARK, false)
+        // Tangkap density bawaan sebelum diskalakan, lalu pasang ukuran
+        // elemen tersimpan sebelum layar pertama dibangun.
+        baseDensityDpi = resources.configuration.densityDpi
+        elementSize = ElementSize.fromKey(uiPrefs.getString(KEY_ELEMENT_SIZE, null))
+        applyElementSize()
         store = VaultStore(this)
         auth = FirebaseAuth.getInstance()
         credentialManager = CredentialManager.create(this)
@@ -498,10 +508,54 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Ganti tema gelap/terang dengan circular reveal dari tombol switch:
-     * tampilan lama difoto (snapshot bitmap), tema baru dirender di
-     * bawahnya, lalu foto lama menyusut melingkar dari posisi tombol
-     * sehingga tema baru terlihat menyebar ke seluruh layar (±400 ms).
+     * Pasang skala ukuran elemen terpilih ke density layar. Semua ukuran
+     * UI dibangun dari dp/sp, jadi satu skala ini mengubah card, tombol,
+     * input, teks, radius, dan jarak sekaligus, termasuk dialog yang
+     * dibuat sesudahnya. Dihitung selalu dari density bawaan perangkat.
+     */
+    private fun applyElementSize() {
+        if (baseDensityDpi <= 0) return
+        val config = android.content.res.Configuration(resources.configuration)
+        config.densityDpi = scaledDensityDpi(baseDensityDpi, elementSize)
+        @Suppress("DEPRECATION")
+        resources.updateConfiguration(config, resources.displayMetrics)
+    }
+
+    /**
+     * Render ulang layar yang sedang tampil sambil mempertahankan isi
+     * input, posisi gulir daftar akun, dan keadaan brankas terbuka.
+     * Dipakai sesudah ganti ukuran elemen supaya berlaku langsung.
+     */
+    private fun rerenderPreservingState() {
+        val saved = mutableListOf<Pair<String, String>>()
+        collectInputs(currentRoot, saved)
+        (currentRoot?.findViewWithTag<RecyclerView>(TAG_ACCOUNT_LIST)?.layoutManager
+            as? LinearLayoutManager)?.let { pendingListState = it.onSaveInstanceState() }
+        currentScreen?.invoke()
+        restoreInputs(currentRoot, saved)
+    }
+
+    /**
+     * Ganti ukuran elemen, simpan pilihannya, dan terapkan langsung
+     * tanpa restart. Pilihan yang sama dengan yang berlaku diabaikan.
+     *
+     * @param size pilihan ukuran baru dari pengaturan.
+     */
+    private fun setElementSize(size: ElementSize) {
+        if (size == elementSize) return
+        elementSize = size
+        getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_ELEMENT_SIZE, size.key).apply()
+        applyElementSize()
+        rerenderPreservingState()
+    }
+
+    /**
+     * Ganti tema gelap/terang dengan circular reveal dari tombol switch
+     * di kanan atas: tampilan lama difoto (snapshot bitmap), tema baru
+     * dirender di bawahnya, lalu foto lama menyusut melingkar menuju
+     * posisi tombol sehingga tema baru terlihat menyebar dari kanan
+     * atas ke seluruh layar (±400 ms).
      * Keadaan layar dipertahankan: isi input dipulihkan, posisi gulir
      * daftar akun disimpan/dipulihkan, brankas tetap terbuka. Bila
      * snapshot gagal, jatuh ke ganti tema langsung seperti sebelumnya.
@@ -512,6 +566,17 @@ class MainActivity : Activity() {
         if (themeAnimating) return
         val root = currentRoot
         val decor = window.decorView as? ViewGroup
+        // Tangkap pusat tombol switch SEBELUM render ulang: sesudah layar
+        // diganti, tombol lama lepas dari window dan getLocationInWindow
+        // mengembalikan (0,0) sehingga animasi menyebar dari kiri atas.
+        // Tombol switch selalu di kanan atas; itu pula cadangannya bila
+        // posisi tombol tidak terbaca.
+        val decorLocation = IntArray(2).also { decor?.getLocationInWindow(it) }
+        val revealCenter: Pair<Int, Int>? = if (from != null && from.isAttachedToWindow) {
+            val location = IntArray(2).also { from.getLocationInWindow(it) }
+            (location[0] - decorLocation[0] + from.width / 2) to
+                (location[1] - decorLocation[1] + from.height / 2)
+        } else null
         val snapshot = if (root != null && root.width > 0 && root.height > 0) {
             runCatching {
                 android.graphics.Bitmap.createBitmap(
@@ -531,45 +596,44 @@ class MainActivity : Activity() {
         currentScreen?.invoke()
         restoreInputs(currentRoot, saved)
 
-        if (snapshot == null || decor == null || from == null) {
+        if (snapshot == null || decor == null) {
             snapshot?.recycle()
             return
         }
-        val overlay = android.widget.ImageView(this).apply {
-            setImageBitmap(snapshot)
-            scaleType = android.widget.ImageView.ScaleType.FIT_XY
-            isClickable = true
-        }
+        val overlay = ThemeRevealOverlay(this, snapshot)
         decor.addView(
             overlay,
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
-        val location = IntArray(2)
-        from.getLocationInWindow(location)
-        val cx = location[0] + from.width / 2
-        val cy = location[1] + from.height / 2
+        // Pusat lingkaran = tombol switch di kanan atas; cadangan pojok
+        // kanan atas bila tombol tidak terbaca posisinya.
+        val cx = revealCenter?.first ?: (decor.width - dp(48))
+        val cy = revealCenter?.second ?: (insetTopPx + dp(48))
         val endRadius = kotlin.math.hypot(
             maxOf(cx, decor.width - cx).toDouble(),
             maxOf(cy, decor.height - cy).toDouble()
         ).toFloat()
         themeAnimating = true
-        val animator = android.view.ViewAnimationUtils.createCircularReveal(
-            overlay, cx, cy, endRadius, 0f
-        ).apply {
+        // Lingkaran penghapus membesar DARI tombol, jadi tema baru
+        // menyebar dari kanan atas ke seluruh layar. (Circular reveal
+        // menyusut pada overlay lama arahnya terbalik: tema baru muncul
+        // dari sudut terjauh lebih dulu.)
+        val animator = android.animation.ValueAnimator.ofFloat(0f, endRadius).apply {
             duration = 400
             interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+            addUpdateListener { overlay.eraseCircle(cx.toFloat(), cy.toFloat(), it.animatedValue as Float) }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 /** Lepas overlay dan bebaskan bitmap sesudah animasi. */
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     decor.removeView(overlay)
-                    snapshot.recycle()
+                    overlay.release()
                     themeAnimating = false
                 }
 
                 /** Sama seperti selesai, bila animasi dibatalkan sistem. */
                 override fun onAnimationCancel(animation: android.animation.Animator) {
                     decor.removeView(overlay)
-                    snapshot.recycle()
+                    overlay.release()
                     themeAnimating = false
                 }
             })
@@ -1893,6 +1957,7 @@ class MainActivity : Activity() {
 
     private fun showSettingTab(layout: LinearLayout) {
         tabTitle(layout, "Setting", vault?.email ?: "")
+        elementSizeRow(layout)
         if (store.hasPin()) {
             menuRow(layout, "key", "PIN cepat", "Aktif di HP ini") {
                 infoDialog("PIN cepat", "PIN aktif. PIN hanya membuka brankas di HP ini; backup tetap perlu master password atau recovery key.")
@@ -1913,6 +1978,53 @@ class MainActivity : Activity() {
         ) { checkUpdate(manual = true) }
         menuRow(layout, "user", "Keluar Google", "Brankas ikut terkunci") { signOutGoogle() }
         menuRow(layout, "lock", "Kunci sekarang", danger = true) { lockVault("Brankas dikunci.") }
+    }
+
+    /**
+     * Kartu pengaturan ukuran elemen di tab Setting: tiga pilihan
+     * Kecil/Normal/Besar, yang aktif ditandai, dan pilihan langsung
+     * berlaku begitu diketuk (layar dirender ulang dengan skala baru).
+     *
+     * @param layout kolom konten tab Setting.
+     */
+    private fun elementSizeRow(layout: LinearLayout) {
+        val card = card(layout)
+        card.addView(TextView(this).apply {
+            text = "Ukuran elemen"
+            textSize = 16f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.text)
+        })
+        card.addView(TextView(this).apply {
+            text = "Card, tombol, dan form input. Besar adalah ukuran asal."
+            textSize = 13f; setTextColor(palette.muted)
+            setPadding(0, dp(2), 0, dp(12))
+        })
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(palette.surfaceAlt, 20, palette.border)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        ElementSize.entries.forEach { size ->
+            val selected = size == elementSize
+            row.addView(TextView(this).apply {
+                text = size.label
+                textSize = 15f; typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextColor(if (selected) Color.WHITE else palette.muted)
+                background = if (selected) gradient(16) else rounded(Color.TRANSPARENT, 16)
+                setPadding(dp(8), dp(12), dp(8), dp(12))
+                minimumHeight = dp(48)
+                isClickable = true; isFocusable = true
+                isSelected = selected
+                contentDescription = "Ukuran elemen ${size.label}" +
+                    if (selected) ", aktif" else ""
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+                setOnClickListener { setElementSize(size) }
+            })
+        }
+        card.addView(row)
     }
 
     private fun showCreatePin() {
@@ -2392,6 +2504,7 @@ class MainActivity : Activity() {
         private const val REQUEST_TEMPLATE_EXCEL = 1005
         private const val UI_PREFS = "ui_prefs"
         private const val KEY_DARK = "dark_mode"
+        private const val KEY_ELEMENT_SIZE = "element_size"
         private const val KEY_LAST_UPDATE_CHECK = "last_update_check"
         // Extra breathing room below the status bar on every screen.
         private const val CONTENT_TOP_EXTRA_DP = 18
