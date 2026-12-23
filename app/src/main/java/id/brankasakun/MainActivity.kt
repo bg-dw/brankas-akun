@@ -4,13 +4,18 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
+import android.content.res.ColorStateList
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.view.animation.DecelerateInterpolator
+import android.view.inputmethod.InputMethodManager
 import android.view.ContextThemeWrapper
 import android.widget.FrameLayout
 import android.net.Uri
@@ -30,6 +35,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -166,9 +172,54 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    /**
+     * Setiap sentuhan memperbarui waktu interaksi terakhir; ketukan di
+     * luar form input yang sedang aktif melepas fokus dan menyembunyikan
+     * keyboard. Kejadian sentuh tidak pernah ditelan di sini, jadi
+     * tombol/daftar yang diketuk tetap berfungsi normal dan ketukan
+     * pada input lain tetap memindahkan fokus ke input itu.
+     *
+     * @param ev kejadian sentuh yang masuk.
+     * @return hasil penyaluran sentuh bawaan activity.
+     */
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
         lastInteractionAt = System.currentTimeMillis()
+        if (ev != null && ev.action == MotionEvent.ACTION_DOWN) {
+            dismissKeyboardIfTapOutside(currentFocus, ev.rawX, ev.rawY)
+        }
         return super.dispatchTouchEvent(ev)
+    }
+
+    /**
+     * Lepas fokus dan sembunyikan keyboard bila ketukan berada di luar
+     * batas input yang sedang aktif. Dipakai layar utama maupun modal.
+     *
+     * @param focused view yang sedang memegang fokus, bila ada.
+     * @param rawX koordinat X ketukan di layar.
+     * @param rawY koordinat Y ketukan di layar.
+     */
+    private fun dismissKeyboardIfTapOutside(focused: View?, rawX: Float, rawY: Float) {
+        val input = focused as? EditText ?: return
+        val location = IntArray(2)
+        input.getLocationOnScreen(location)
+        val bounds = Rect(
+            location[0], location[1],
+            location[0] + input.width, location[1] + input.height
+        )
+        if (!bounds.contains(rawX.toInt(), rawY.toInt())) {
+            input.clearFocus()
+            hideKeyboard(input)
+        }
+    }
+
+    /**
+     * Sembunyikan keyboard lunak dari jendela view yang diberikan.
+     *
+     * @param view view pemilik jendela, biasanya input yang aktif.
+     */
+    private fun hideKeyboard(view: View) {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(view.windowToken, 0)
     }
 
     override fun onPause() {
@@ -1268,13 +1319,353 @@ class MainActivity : Activity() {
 
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
 
-    private fun dialogBuilder(): AlertDialog.Builder =
-        AlertDialog.Builder(
-            ContextThemeWrapper(
-                this,
-                if (darkMode) R.style.Theme_BrankasAkun_Dialog_Dark else R.style.Theme_BrankasAkun_Dialog_Light
-            )
-        )
+    /**
+     * Pembangun modal bersama untuk seluruh dialog aplikasi (PIN,
+     * konfirmasi hapus, pratinjau impor, pembaruan/unduhan, pilihan,
+     * info): permukaan lembut membulat mengikuti tema gelap-terang,
+     * judul jelas, tombol utama gradien menonjol, tombol batal tenang,
+     * latar diredupkan halus, dan animasi masuk ±200 ms membesar dari
+     * tengah sambil naik lembut. Ukuran mengikuti skala elemen
+     * Kecil/Normal/Besar karena semua ukuran dibangun dari dp/sp.
+     * API-nya meniru AlertDialog.Builder seperlunya supaya pemanggil
+     * lama tidak berubah.
+     */
+    private inner class ModalBuilder {
+        private var title: String? = null
+        private var message: String? = null
+        private var positiveText: String? = null
+        private var positiveListener: ((AlertDialog, Int) -> Unit)? = null
+        private var negativeText: String? = null
+        private var negativeListener: ((AlertDialog, Int) -> Unit)? = null
+        private var items: Array<String>? = null
+        private var itemsListener: ((AlertDialog, Int) -> Unit)? = null
+        private var customView: View? = null
+        private var cancelable = true
+        private var loading = false
+        private var positiveDanger = false
+        private var dismissOnNegative = true
+        private var dialog: AlertDialog? = null
+        private var root: LinearLayout? = null
+
+        /** Tombol batal yang sudah dibangun, untuk diubah pemanggil. */
+        var negativeButton: Button? = null
+            private set
+
+        /**
+         * Tetapkan judul modal.
+         *
+         * @param value teks judul.
+         * @return pembangun ini untuk dirangkai.
+         */
+        fun setTitle(value: String): ModalBuilder = apply { title = value }
+
+        /**
+         * Tetapkan pesan modal.
+         *
+         * @param value teks pesan.
+         * @return pembangun ini untuk dirangkai.
+         */
+        fun setMessage(value: String): ModalBuilder = apply { message = value }
+
+        /**
+         * Tetapkan tombol utama yang menonjol.
+         *
+         * @param text label tombol.
+         * @param listener aksi ketukan, boleh null untuk sekadar menutup.
+         * @return pembangun ini untuk dirangkai.
+         */
+        fun setPositiveButton(
+            text: String,
+            listener: ((AlertDialog, Int) -> Unit)?
+        ): ModalBuilder = apply {
+            positiveText = text
+            positiveListener = listener
+        }
+
+        /**
+         * Tetapkan tombol batal yang tenang.
+         *
+         * @param text label tombol.
+         * @param listener aksi ketukan, boleh null untuk sekadar menutup.
+         * @return pembangun ini untuk dirangkai.
+         */
+        fun setNegativeButton(
+            text: String,
+            listener: ((AlertDialog, Int) -> Unit)?
+        ): ModalBuilder = apply {
+            negativeText = text
+            negativeListener = listener
+        }
+
+        /**
+         * Tetapkan daftar pilihan yang bisa diketuk.
+         *
+         * @param values label tiap pilihan.
+         * @param listener aksi pilihan dengan indeksnya.
+         * @return pembangun ini untuk dirangkai.
+         */
+        fun setItems(
+            values: Array<String>,
+            listener: ((AlertDialog, Int) -> Unit)?
+        ): ModalBuilder = apply {
+            items = values
+            itemsListener = listener
+        }
+
+        /**
+         * Sisipkan tampilan khusus, mis. progress unduhan.
+         *
+         * @param view tampilan yang disisipkan di bawah pesan.
+         * @return pembangun ini untuk dirangkai.
+         */
+        fun setView(view: View): ModalBuilder = apply { customView = view }
+
+        /**
+         * Atur apakah modal bisa ditutup dengan tombol kembali/ketuk luar.
+         *
+         * @param value true bila boleh dibatalkan begitu saja.
+         * @return pembangun ini untuk dirangkai.
+         */
+        fun setCancelable(value: Boolean): ModalBuilder = apply { cancelable = value }
+
+        /**
+         * Tampilkan pemintal memuat di samping pesan, untuk modal
+         * proses seperti pengecekan PIN.
+         *
+         * @param value true untuk menampilkan pemintal.
+         * @return pembangun ini untuk dirangkai.
+         */
+        fun setLoading(value: Boolean): ModalBuilder = apply { loading = value }
+
+        /**
+         * Warnai tombol utama sebagai tindakan berbahaya, mis. hapus.
+         *
+         * @return pembangun ini untuk dirangkai.
+         */
+        fun setPositiveDanger(): ModalBuilder = apply { positiveDanger = true }
+
+        /**
+         * Atur apakah ketukan tombol batal menutup modal; unduhan
+         * mematikannya supaya modal tetap tampil selama membatalkan.
+         *
+         * @param value true bila ketukan batal menutup modal.
+         * @return pembangun ini untuk dirangkai.
+         */
+        fun setDismissOnNegative(value: Boolean): ModalBuilder =
+            apply { dismissOnNegative = value }
+
+        /**
+         * Bangun modal tanpa menampilkannya.
+         *
+         * @return dialog siap tampil dengan tampilan modern bersama.
+         */
+        fun create(): AlertDialog {
+            val content = buildContent()
+            root = content
+            val created = AlertDialog.Builder(
+                ContextThemeWrapper(
+                    this@MainActivity,
+                    if (darkMode) {
+                        R.style.Theme_BrankasAkun_Dialog_Dark
+                    } else {
+                        R.style.Theme_BrankasAkun_Dialog_Light
+                    }
+                )
+            ).setView(content).setCancelable(cancelable).create()
+            dialog = created
+            return created
+        }
+
+        /**
+         * Bangun dan tampilkan modal dengan gaya jendela + animasi masuk.
+         *
+         * @return dialog yang sedang tampil.
+         */
+        fun show(): AlertDialog {
+            val created = create()
+            created.show()
+            styleWindow(created)
+            return created
+        }
+
+        /**
+         * Terapkan latar transparan, redup halus, lebar wajar, dan
+         * animasi masuk pada jendela modal yang baru tampil. Juga
+         * dipakai pemanggil yang membuat dialog lewat [create].
+         *
+         * @param created dialog yang sudah ditampilkan.
+         */
+        fun styleWindow(created: AlertDialog) {
+            created.window?.apply {
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                attributes = attributes.apply { dimAmount = 0.45f }
+                val width = (resources.displayMetrics.widthPixels * 0.92f).toInt()
+                    .coerceAtMost(dp(440))
+                setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT)
+            }
+            root?.apply {
+                alpha = 0f
+                scaleX = 0.94f
+                scaleY = 0.94f
+                translationY = dp(14).toFloat()
+                animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                    .setDuration(200)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            }
+        }
+
+        /**
+         * Susun isi modal: judul, pesan/pemintal, tampilan khusus,
+         * pilihan, lalu baris tombol.
+         *
+         * @return akar tampilan modal.
+         */
+        private fun buildContent(): LinearLayout {
+            val content = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(palette.surface, 28, palette.border)
+                setPadding(dp(24), dp(24), dp(24), dp(20))
+                // Ketuk area kosong modal di luar input: keyboard hilang.
+                setOnTouchListener { _, event ->
+                    if (event.action == MotionEvent.ACTION_DOWN) {
+                        dismissKeyboardIfTapOutside(
+                            dialog?.currentFocus, event.rawX, event.rawY
+                        )
+                    }
+                    false
+                }
+            }
+            title?.let {
+                content.addView(TextView(this@MainActivity).apply {
+                    text = it
+                    textSize = 19f
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                    setTextColor(palette.text)
+                })
+            }
+            if (loading) {
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(16), 0, dp(4))
+                }
+                row.addView(ProgressBar(this@MainActivity).apply {
+                    isIndeterminate = true
+                    indeterminateTintList = ColorStateList.valueOf(palette.accent)
+                    layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+                })
+                row.addView(TextView(this@MainActivity).apply {
+                    text = message ?: ""
+                    textSize = 15f
+                    setTextColor(palette.muted)
+                    setPadding(dp(14), 0, 0, 0)
+                })
+                content.addView(row)
+            } else {
+                message?.let {
+                    content.addView(TextView(this@MainActivity).apply {
+                        text = it
+                        textSize = 15f
+                        setTextColor(palette.muted)
+                        setLineSpacing(0f, 1.25f)
+                        setPadding(0, dp(10), 0, 0)
+                    })
+                }
+            }
+            customView?.let {
+                it.layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(16) }
+                content.addView(it)
+            }
+            items?.forEachIndexed { index, label ->
+                content.addView(TextView(this@MainActivity).apply {
+                    text = label
+                    textSize = 16f
+                    setTextColor(palette.text)
+                    background = rounded(palette.surfaceAlt, 16, palette.border)
+                    setPadding(dp(18), dp(16), dp(18), dp(16))
+                    isClickable = true
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(12) }
+                    setOnClickListener {
+                        hideKeyboard(this)
+                        dialog?.dismiss()
+                        dialog?.let { d -> itemsListener?.invoke(d, index) }
+                    }
+                })
+            }
+            if (positiveText != null || negativeText != null) {
+                val buttons = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(22), 0, 0)
+                }
+                negativeText?.let { label ->
+                    val button = Button(this@MainActivity).apply {
+                        text = label
+                        textSize = 15f
+                        isAllCaps = false
+                        setTextColor(palette.muted)
+                        background = rounded(palette.chip, 16)
+                        setPadding(dp(20), dp(12), dp(20), dp(12))
+                        stateListAnimator = null
+                        setOnClickListener {
+                            hideKeyboard(this)
+                            if (dismissOnNegative) dialog?.dismiss()
+                            dialog?.let { d ->
+                                negativeListener?.invoke(d, AlertDialog.BUTTON_NEGATIVE)
+                            }
+                        }
+                    }
+                    negativeButton = button
+                    buttons.addView(button)
+                }
+                positiveText?.let { label ->
+                    buttons.addView(Button(this@MainActivity).apply {
+                        text = label
+                        textSize = 15f
+                        isAllCaps = false
+                        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                        background = if (positiveDanger) {
+                            rounded(palette.danger, 16)
+                        } else {
+                            gradient(16)
+                        }
+                        setPadding(dp(22), dp(12), dp(22), dp(12))
+                        stateListAnimator = null
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { leftMargin = dp(12) }
+                        setOnClickListener {
+                            hideKeyboard(this)
+                            dialog?.dismiss()
+                            dialog?.let { d ->
+                                positiveListener?.invoke(d, AlertDialog.BUTTON_POSITIVE)
+                            }
+                        }
+                    })
+                }
+                content.addView(buttons)
+            }
+            return content
+        }
+    }
+
+    /**
+     * Mulai membangun modal modern bersama; semua dialog aplikasi
+     * lewat sini supaya tampilannya konsisten.
+     *
+     * @return pembangun modal baru.
+     */
+    private fun dialogBuilder(): ModalBuilder = ModalBuilder()
 
     private fun infoDialog(title: String, message: String) {
         dialogBuilder().setTitle(title).setMessage(message)
@@ -1282,12 +1673,14 @@ class MainActivity : Activity() {
     }
 
     private fun <T> runBusy(message: String, task: () -> T, success: (T) -> Unit, failure: (Exception) -> Unit = { toast(it.message ?: "Terjadi kesalahan") }) {
-        val dialog = dialogBuilder()
+        val modal = dialogBuilder()
             .setTitle("Brankas Akun")
             .setMessage(message)
+            .setLoading(true)
             .setCancelable(false)
-            .create()
+        val dialog = modal.create()
         dialog.show()
+        modal.styleWindow(dialog)
         executor.execute {
             try {
                 val result = task()
@@ -2120,6 +2513,7 @@ class MainActivity : Activity() {
             .setTitle("Hapus akun?")
             .setMessage("${account.service} akan dihapus permanen.")
             .setNegativeButton("Batal", null)
+            .setPositiveDanger()
             .setPositiveButton("Hapus") { _, _ ->
                 accounts.removeAll { it.id == account.id }
                 saveAccounts { toast("Akun dihapus."); showHome("brankas") }
@@ -2480,12 +2874,77 @@ class MainActivity : Activity() {
             return
         }
         suppressAutoLockUntil = System.currentTimeMillis() + 3 * 60 * 1000
-        runBusy("Mengunduh pembaruan ${update.versionName}…", {
-            downloadUpdateApk(this, update)
-        }, { apk ->
-            runCatching { installUpdateApk(this, apk) }
-                .onFailure { toast("Gagal membuka pemasang: ${it.message}") }
-        }, { toast("Unduhan gagal: ${it.message}") })
+        val downloader = UpdateDownloader(this, update)
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            isIndeterminate = true
+            progressTintList = ColorStateList.valueOf(palette.accent)
+            indeterminateTintList = ColorStateList.valueOf(palette.accent)
+        }
+        val detail = TextView(this).apply {
+            text = "Menyiapkan unduhan…"
+            textSize = 14f
+            setTextColor(palette.muted)
+            setPadding(0, dp(12), 0, 0)
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(progressBar)
+            addView(detail)
+        }
+        val modal = dialogBuilder()
+            .setTitle("Mengunduh pembaruan ${update.versionName}")
+            .setView(content)
+            .setCancelable(false)
+            .setDismissOnNegative(false)
+        modal.setNegativeButton("Batalkan") { _, _ ->
+            downloader.cancel()
+            detail.text = "Membatalkan unduhan…"
+            modal.negativeButton?.apply {
+                isEnabled = false
+                text = "Membatalkan…"
+            }
+        }
+        val dialog = modal.create()
+        dialog.show()
+        modal.styleWindow(dialog)
+        executor.execute {
+            try {
+                val apk = downloader.download { progress ->
+                    handler.post {
+                        if (isFinishing || isDestroyed || !dialog.isShowing) {
+                            return@post
+                        }
+                        // Unduhan lambat tidak boleh memicu kunci otomatis.
+                        suppressAutoLockUntil =
+                            System.currentTimeMillis() + 3 * 60 * 1000
+                        val percent = progress.percent
+                        if (percent != null) {
+                            progressBar.isIndeterminate = false
+                            progressBar.progress = percent
+                        } else {
+                            progressBar.isIndeterminate = true
+                        }
+                        detail.text = formatDownloadProgress(progress)
+                    }
+                }
+                handler.post {
+                    dialog.dismiss()
+                    runCatching { installUpdateApk(this, apk) }
+                        .onFailure { toast("Gagal membuka pemasang: ${it.message}") }
+                }
+            } catch (e: DownloadCancelledException) {
+                handler.post {
+                    dialog.dismiss()
+                    toast("Unduhan dibatalkan.")
+                }
+            } catch (e: Exception) {
+                handler.post {
+                    dialog.dismiss()
+                    toast("Unduhan gagal: ${e.message}")
+                }
+            }
+        }
     }
 
     private fun requestNotificationPermission() {

@@ -180,48 +180,150 @@ fun checkForUpdate(context: Context): AppUpdate? {
 }
 
 /**
+ * Pengunduh APK update yang melaporkan progress (persentase, ukuran,
+ * kecepatan) dan bisa dibatalkan dari thread lain. Berkas setengah
+ * jadi selalu dibuang; APK tujuan hanya diganti sesudah unduhan utuh
+ * dan sidik jari SHA-256 (bila diterbitkan) cocok.
+ *
+ * @param context konteks aplikasi.
+ * @param update update yang akan diunduh.
+ */
+class UpdateDownloader(
+    private val context: Context,
+    private val update: AppUpdate
+) {
+    @Volatile
+    private var connection: HttpURLConnection? = null
+
+    @Volatile
+    private var cancelled = false
+
+    /**
+     * Batalkan unduhan yang sedang berjalan; aman dipanggil dari
+     * thread utama. Koneksi diputus supaya pembacaan yang macet
+     * segera berhenti, bukan menunggu timeout.
+     */
+    fun cancel() {
+        cancelled = true
+        connection?.disconnect()
+    }
+
+    /**
+     * Unduh APK ke cache aplikasi dan verifikasi SHA-256 bila
+     * diterbitkan. Panggil dari thread latar.
+     *
+     * @param onProgress laporan progress berkala (paling sering tiap
+     *   200 ms) dari thread latar; pemanggil yang memindahkannya ke
+     *   thread utama untuk tampilan.
+     * @return berkas APK hasil unduhan yang siap dipasang.
+     * @throws DownloadCancelledException bila dibatalkan lewat [cancel].
+     */
+    fun download(onProgress: (DownloadProgress) -> Unit = {}): File {
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val target = File(dir, "brankas-akun-update.apk")
+        val tmp = File(dir, "brankas-akun-update.apk.tmp")
+        val conn = (URL(update.apkUrl).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 60_000
+            setRequestProperty("User-Agent", "BrankasAkun-Android")
+        }
+        connection = conn
+        try {
+            if (cancelled) throw DownloadCancelledException()
+            require(conn.responseCode == HttpURLConnection.HTTP_OK) {
+                "Unduhan gagal (HTTP ${conn.responseCode})"
+            }
+            val totalBytes = conn.contentLengthLong
+            val speedMeter = DownloadSpeedMeter()
+            var downloadedBytes = 0L
+            var lastReportMs = 0L
+
+            /**
+             * Laporkan progress bila sudah waktunya (atau dipaksa pada
+             * awal/akhir unduhan), lengkap dengan kecepatan halus.
+             *
+             * @param force true untuk melaporkan sekarang juga.
+             */
+            fun report(force: Boolean = false) {
+                val nowMs = System.currentTimeMillis()
+                if (!force && nowMs - lastReportMs < PROGRESS_INTERVAL_MS) return
+                lastReportMs = nowMs
+                onProgress(
+                    DownloadProgress(
+                        downloadedBytes,
+                        totalBytes,
+                        speedMeter.sample(downloadedBytes, nowMs)
+                    )
+                )
+            }
+
+            report(force = true)
+            val digest = MessageDigest.getInstance("SHA-256")
+            conn.inputStream.use { input ->
+                tmp.outputStream().use { out ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        if (cancelled) throw DownloadCancelledException()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        out.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
+                        downloadedBytes += read
+                        report()
+                    }
+                }
+            }
+            if (cancelled) throw DownloadCancelledException()
+            report(force = true)
+            require(downloadedBytes > 0) { "Unduhan kosong" }
+            require(totalBytes <= 0 || downloadedBytes == totalBytes) {
+                "Unduhan tidak lengkap (${formatBytes(downloadedBytes)} dari " +
+                    "${formatBytes(totalBytes)}), coba lagi"
+            }
+            if (update.sha256 != null) {
+                val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                require(actual == update.sha256) {
+                    "Sidik jari APK tidak cocok, unduhan dibatalkan"
+                }
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            return target
+        } catch (e: Exception) {
+            // Berkas setengah jadi tidak boleh tertinggal, apalagi terpasang.
+            tmp.delete()
+            if (cancelled && e !is DownloadCancelledException) {
+                throw DownloadCancelledException()
+            }
+            throw e
+        } finally {
+            connection = null
+            conn.disconnect()
+        }
+    }
+
+    companion object {
+        /** Jarak minimum antar laporan progress ke tampilan. */
+        private const val PROGRESS_INTERVAL_MS = 200L
+    }
+}
+
+/**
  * Unduh APK update ke cache aplikasi dan verifikasi SHA-256 bila
  * diterbitkan. Panggil dari thread latar.
  *
  * @param context konteks aplikasi.
  * @param update update yang akan diunduh.
+ * @param onProgress laporan progress berkala dari thread latar.
  * @return berkas APK hasil unduhan yang siap dipasang.
  */
-fun downloadUpdateApk(context: Context, update: AppUpdate): File {
-    val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-    val target = File(dir, "brankas-akun-update.apk")
-    val tmp = File(dir, "brankas-akun-update.apk.tmp")
-    val conn = (URL(update.apkUrl).openConnection() as HttpURLConnection).apply {
-        connectTimeout = 15_000
-        readTimeout = 60_000
-        setRequestProperty("User-Agent", "BrankasAkun-Android")
-    }
-    require(conn.responseCode == HttpURLConnection.HTTP_OK) {
-        "Unduhan gagal (HTTP ${conn.responseCode})"
-    }
-    val digest = MessageDigest.getInstance("SHA-256")
-    conn.inputStream.use { input ->
-        tmp.outputStream().use { out ->
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                out.write(buffer, 0, read)
-                digest.update(buffer, 0, read)
-            }
-        }
-    }
-    require(tmp.length() > 0) { "Unduhan kosong" }
-    if (update.sha256 != null) {
-        val actual = digest.digest().joinToString("") { "%02x".format(it) }
-        require(actual == update.sha256) { "Sidik jari APK tidak cocok, unduhan dibatalkan" }
-    }
-    if (!tmp.renameTo(target)) {
-        tmp.copyTo(target, overwrite = true)
-        tmp.delete()
-    }
-    return target
-}
+fun downloadUpdateApk(
+    context: Context,
+    update: AppUpdate,
+    onProgress: (DownloadProgress) -> Unit = {}
+): File = UpdateDownloader(context, update).download(onProgress)
 
 /**
  * Apakah aplikasi sudah diizinkan memasang APK dari sumber ini.
