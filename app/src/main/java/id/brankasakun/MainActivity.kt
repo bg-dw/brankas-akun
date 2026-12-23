@@ -3,11 +3,13 @@ package id.brankasakun
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.res.ColorStateList
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Rect
@@ -91,6 +93,23 @@ class MainActivity : Activity() {
     private var pausedAt: Long = 0
     private var suppressAutoLockUntil: Long = 0
     private var browserSignInInProgress = false
+    // Penerima siaran layar mati: HP terkunci berarti brankas ikut
+    // terkunci seketika, membuka lagi memerlukan PIN/master password.
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        /**
+         * Kunci brankas begitu layar HP mati, selama brankas sedang
+         * terbuka. Rotasi dan dialog sistem sesaat tidak memicu siaran
+         * ini, jadi tidak ikut mengunci.
+         *
+         * @param context konteks penerima siaran.
+         * @param intent siaran yang diterima.
+         */
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF && vaultKey != null) {
+                lockVault("Brankas dikunci karena HP terkunci.")
+            }
+        }
+    }
     private var handlingPendingAuthResult = false
     private val signOutGate = GoogleSignOutGate()
     // Incremented on explicit sign-out so callbacks from an earlier auth
@@ -163,9 +182,26 @@ class MainActivity : Activity() {
             routeAfterGoogleSession()
         }
         handler.postDelayed(autoLockCheck, 30_000)
+        registerScreenOffReceiver()
+    }
+
+    /**
+     * Daftarkan penerima siaran layar mati selama activity hidup, supaya
+     * mengunci HP langsung mengunci brankas juga. Bila proses aplikasi
+     * mati saat layar mati, kunci vault memang sudah hilang dari memori
+     * dan pembukaan berikutnya tetap melewati gerbang PIN/master.
+     */
+    private fun registerScreenOffReceiver() {
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(screenOffReceiver, filter)
+        }
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(screenOffReceiver) }
         handler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
         clearSecrets()
@@ -1126,6 +1162,55 @@ class MainActivity : Activity() {
         }
         layout.addView(b)
         return b
+    }
+
+    /**
+     * Baris aksi form: tombol Batal di kiri dan Simpan di kanan, sejajar
+     * satu baris dengan lebar seimbang. Simpan menonjol sebagai aksi utama
+     * (gradien), Batal tenang (permukaan + garis tepi).
+     *
+     * @param layout wadah vertikal tempat baris ditambahkan.
+     * @param onCancel aksi tombol Batal.
+     * @param onSave aksi tombol Simpan.
+     */
+    private fun formActionRow(layout: LinearLayout, onCancel: () -> Unit, onSave: () -> Unit) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6); bottomMargin = dp(6) }
+        }
+        row.addView(Button(this).apply {
+            text = "Batal"
+            textSize = 16f
+            minHeight = dp(58)
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.accent)
+            background = rounded(palette.surface, 30, palette.border)
+            elevation = dp(2).toFloat()
+            stateListAnimator = null
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { rightMargin = dp(6) }
+            setOnClickListener { onCancel() }
+        })
+        row.addView(Button(this).apply {
+            text = "Simpan  →"
+            textSize = 16f
+            minHeight = dp(58)
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = gradient(30)
+            elevation = dp(6).toFloat()
+            stateListAnimator = null
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { leftMargin = dp(6) }
+            setOnClickListener { onSave() }
+        })
+        layout.addView(row)
     }
 
     /** Compact pill action with icon + label (copy/edit/delete etc.). */
@@ -2419,6 +2504,18 @@ class MainActivity : Activity() {
         })
         status.addView(row)
         layout.addView(Space(10))
+        if (DriveBackup.isEnabled(this)) {
+            menuRow(layout, "globe", "Backup Google Drive", "Aktif • satu berkas terakhir") {
+                uploadDriveNow()
+            }
+            menuRow(layout, "import", "Pulihkan dari Drive", "Backup terakhir di Google Drive") {
+                restoreFromDrive()
+            }
+        } else {
+            menuRow(layout, "globe", "Aktifkan backup Drive", "Satu berkas terenkripsi di Google Drive") {
+                explainDriveBackup()
+            }
+        }
         menuRow(layout, "export", "Ekspor file", ".brankasbackup") { startExport() }
         menuRow(layout, "globe", "Bagikan", "Drive / Gmail") { shareBackup() }
         menuRow(layout, "import", "Impor / pulihkan", "Dari file backup") { startImport() }
@@ -2556,7 +2653,7 @@ class MainActivity : Activity() {
         val category = input(layout, "Kategori (opsional)", existing?.category ?: "", icon = "tag")
         val note = input(layout, "Catatan (opsional)", existing?.note ?: "", multiline = true, icon = "note")
 
-        button(layout, "Simpan") {
+        formActionRow(layout, onCancel = { showHome("brankas") }) {
             val serviceValue = service.text.toString().trim()
             val usernameValue = username.text.toString().trim()
             val passwordValue = password.text.toString()
@@ -2568,7 +2665,7 @@ class MainActivity : Activity() {
                     usernameValue.isEmpty() -> username.requestFocus()
                     else -> password.requestFocus()
                 }
-                return@button
+                return@formActionRow
             }
             if (existing == null) {
                 accounts.add(AccountItem(
@@ -2583,7 +2680,6 @@ class MainActivity : Activity() {
             }
             saveAccounts { toast("Tersimpan."); showHome("brankas") }
         }
-        linkButton(layout, "Batal") { showHome("brankas") }
         setScreen(rootView) { showAccountForm(existing) }
     }
 
@@ -2662,6 +2758,84 @@ class MainActivity : Activity() {
     }
 
     // ---------- Backup export/import/share ----------
+
+    /**
+     * Jelaskan backup Google Drive sebelum meminta izinnya pertama kali:
+     * satu berkas terenkripsi di ruang aplikasi tersembunyi Drive
+     * (appDataFolder), ditimpa tiap backup supaya tidak memakan tempat.
+     */
+    private fun explainDriveBackup() {
+        dialogBuilder()
+            .setTitle("Backup Google Drive")
+            .setMessage(
+                "Setiap backup juga disimpan ke Google Drive akun yang sedang login, " +
+                    "di ruang khusus aplikasi yang tersembunyi. Hanya satu berkas " +
+                    "terenkripsi terakhir yang disimpan, berkas lama ditimpa. " +
+                    "Aplikasi tidak bisa melihat berkas Drive lain milik Ayah."
+            )
+            .setNegativeButton("Batal", null)
+            .setPositiveButton("Aktifkan") { _, _ -> requestDriveConsent() }
+            .show()
+    }
+
+    /**
+     * Minta otorisasi Drive; bila Google menampilkan layar persetujuan,
+     * jalankan resolusinya dan lanjutkan di onActivityResult.
+     */
+    private fun requestDriveConsent() {
+        suppressAutoLockUntil = System.currentTimeMillis() + 3 * 60 * 1000
+        runBusy("Meminta izin Google Drive…", {
+            DriveBackup.authorize(this)
+        }, { result ->
+            val resolution = result.pendingIntent
+            if (result.hasResolution() && resolution != null) {
+                runCatching {
+                    startIntentSenderForResult(
+                        resolution.intentSender, REQUEST_DRIVE_CONSENT, null, 0, 0, 0
+                    )
+                }.onFailure { toast("Layar izin Drive tidak dapat dibuka.") }
+            } else {
+                DriveBackup.setEnabled(this)
+                uploadDriveNow()
+            }
+        }, { toast("Izin Drive gagal diminta: ${it.message}") })
+    }
+
+    /**
+     * Unggah backup terenkripsi terbaru ke Drive sekarang juga, lalu
+     * segarkan tab Backup supaya statusnya terlihat.
+     */
+    private fun uploadDriveNow() {
+        runBusy("Mengunggah backup ke Google Drive…", {
+            DriveBackup.uploadLatest(this, store.readVaultBytes())
+        }, {
+            toast("Backup tersimpan di Google Drive.")
+            showHome("backup")
+        }, {
+            toast("Backup Drive menunggu: ${DriveBackup.statusText(this)}")
+            showHome("backup")
+        })
+    }
+
+    /**
+     * Unduh backup terakhir dari Drive lalu masuk alur pulihkan yang ada
+     * (verifikasi master password/recovery key sebelum vault diganti).
+     */
+    private fun restoreFromDrive() {
+        suppressAutoLockUntil = System.currentTimeMillis() + 3 * 60 * 1000
+        runBusy("Mengunduh backup dari Google Drive…", {
+            val bytes = DriveBackup.downloadLatest(this)
+            require(bytes.size <= 5 * 1024 * 1024) { "File backup terlalu besar" }
+            bytes to VaultFile.fromJson(JSONObject(bytes.toString(Charsets.UTF_8)))
+        }, { (bytes, imported) -> askImportCredential(bytes, imported) }, {
+            if (it is DriveConsentNeededException) {
+                toast("Aktifkan backup Drive dulu untuk memberi izin.")
+            } else {
+                toast("Backup Drive tidak dapat diunduh: ${it.message}")
+            }
+        })
+    }
+
     private fun startExport() {
         if (!store.exists()) return toast("Brankas belum dibuat.")
         suppressAutoLockUntil = System.currentTimeMillis() + 3 * 60 * 1000
@@ -2768,6 +2942,15 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_DRIVE_CONSENT) {
+            if (resultCode == RESULT_OK) {
+                DriveBackup.setEnabled(this)
+                uploadDriveNow()
+            } else {
+                toast("Izin Google Drive tidak diberikan; backup lokal tetap berjalan.")
+            }
+            return
+        }
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         when (requestCode) {
@@ -3040,6 +3223,7 @@ class MainActivity : Activity() {
         private const val REQUEST_NOTIFICATIONS = 1003
         private const val REQUEST_IMPORT_EXCEL = 1004
         private const val REQUEST_TEMPLATE_EXCEL = 1005
+        private const val REQUEST_DRIVE_CONSENT = 1006
         private const val UI_PREFS = "ui_prefs"
         private const val KEY_DARK = "dark_mode"
         private const val KEY_ELEMENT_SIZE = "element_size"

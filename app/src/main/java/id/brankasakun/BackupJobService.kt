@@ -151,6 +151,12 @@ class BackupJobService : JobService() {
                 }
                 val now = System.currentTimeMillis()
                 prefs.edit().putLong(KEY_LAST_SUCCESS, now).remove(KEY_LAST_ERROR).apply()
+                // Backup Drive menyusul sesudah lokal selesai; kegagalannya
+                // (offline/belum login/izin ditolak) dicatat sebagai status
+                // Drive dan tidak menggagalkan backup lokal.
+                if (DriveBackup.isEnabled(context)) {
+                    runCatching { DriveBackup.uploadLatest(context, bytes) }
+                }
                 if (notify) {
                     notifyBackup(
                         context,
@@ -209,12 +215,13 @@ class BackupJobService : JobService() {
             val last = maxOf(prefs.getLong(KEY_LAST_SUCCESS, 0L), fileTime)
             val error = prefs.getString(KEY_LAST_ERROR, null)
             val format = SimpleDateFormat("d MMM yyyy HH:mm", Locale("id", "ID"))
-            return when {
+            val local = when {
                 error != null && last == 0L -> "Backup terjadwal terakhir gagal: $error"
                 error != null -> "Backup sukses terakhir ${format.format(Date(last))}. Percobaan berikutnya gagal: $error"
-                last > 0 -> "Backup terenkripsi lokal terakhir: ${format.format(Date(last))}"
+                last > 0 -> "Backup terenkripsi lokal terakhir: ${format.format(Date(last))}."
                 else -> "Backup terjadwal aktif harian; belum ada backup terjadwal yang selesai."
             }
+            return local + "\n" + DriveBackup.statusText(context)
         }
 
         /**

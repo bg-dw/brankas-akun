@@ -12,8 +12,8 @@ android {
         applicationId = "id.brankasakun"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.2.9"
+        versionCode = 15
+        versionName = "1.2.10"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -70,6 +70,8 @@ dependencies {
     implementation("androidx.credentials:credentials:1.3.0")
     implementation("androidx.credentials:credentials-play-services-auth:1.3.0")
     implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")
+    // Otorisasi scope Drive (appDataFolder) untuk backup Google Drive.
+    implementation("com.google.android.gms:play-services-auth:21.3.0")
     testImplementation("junit:junit:4.13.2")
     // org.json asli untuk unit test JVM (stub Android melempar pengecualian).
     testImplementation("org.json:json:20240303")
