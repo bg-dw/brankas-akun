@@ -235,6 +235,11 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
                 canvas.drawLine(x(0.5f), y(0.16f), x(0.5f), y(0.84f), stroke)
                 canvas.drawLine(x(0.16f), y(0.5f), x(0.84f), y(0.5f), stroke)
             }
+            // Tanda × untuk menghapus isi kolom pencarian.
+            "close" -> {
+                canvas.drawLine(x(0.24f), y(0.24f), x(0.76f), y(0.76f), stroke)
+                canvas.drawLine(x(0.76f), y(0.24f), x(0.24f), y(0.76f), stroke)
+            }
             "edit" -> {
                 val p = Path().apply {
                     moveTo(x(0.16f), y(0.84f)); lineTo(x(0.20f), y(0.64f))

@@ -962,6 +962,22 @@ class MainActivity : Activity() {
         })
     }
 
+    /**
+     * Kolom input berikon dalam kartu membulat; password/PIN dapat tombol
+     * mata, dan [clearable] menambah ikon × penghapus isi (untuk pencarian)
+     * yang muncul saat ada teks dan menyembunyikan keyboard saat diketuk.
+     *
+     * @param layout kolom konten tempat input ditambahkan.
+     * @param hint teks petunjuk saat kosong.
+     * @param value isi awal.
+     * @param password true untuk input password bertombol mata.
+     * @param pin true untuk input PIN angka bertombol mata.
+     * @param email true untuk keyboard email.
+     * @param multiline true untuk input banyak baris.
+     * @param icon jenis ikon kiri; null memilih otomatis dari jenis input.
+     * @param clearable true menampilkan ikon × saat isi tidak kosong.
+     * @return EditText yang dibuat.
+     */
     private fun input(
         layout: LinearLayout,
         hint: String,
@@ -970,7 +986,8 @@ class MainActivity : Activity() {
         pin: Boolean = false,
         email: Boolean = false,
         multiline: Boolean = false,
-        icon: String? = null
+        icon: String? = null,
+        clearable: Boolean = false
     ): EditText {
         val iconKind = icon ?: when {
             pin -> "key"
@@ -1037,6 +1054,39 @@ class MainActivity : Activity() {
                 renderEye()
             }
             container.addView(eyeBox)
+        }
+        if (clearable) {
+            // Ikon × di chip lingkaran; area ketuk 48dp, muncul hanya saat
+            // ada teks. Diketuk: isi kosong (daftar kembali penuh lewat
+            // watcher pencarian), fokus lepas, keyboard hilang.
+            val clearBox = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                isClickable = true; isFocusable = true
+                contentDescription = "Hapus pencarian"
+                visibility = if (value.isEmpty()) View.GONE else View.VISIBLE
+            }
+            val chip = FrameLayout(this).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER)
+                background = rounded(palette.surfaceAlt, 17)
+            }
+            chip.addView(IconView(this, "close", palette.muted).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER)
+            })
+            clearBox.addView(chip)
+            clearBox.setOnClickListener {
+                edit.setText("")
+                edit.clearFocus()
+                hideKeyboard(edit)
+            }
+            edit.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    clearBox.visibility =
+                        if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+            container.addView(clearBox)
         }
         layout.addView(container)
         return edit
@@ -2001,9 +2051,38 @@ class MainActivity : Activity() {
      * @param layout kolom konten akar layar (tidak di-scroll luar).
      */
     private fun showVaultTab(layout: LinearLayout) {
-        tabTitle(layout, "Brankas", "${accounts.size} akun tersimpan")
-        val search = input(layout, "Cari akun", searchQuery, icon = "search")
-        button(layout, "＋  Tambah akun") { showAccountForm(null) }
+        // Baris judul: teks "Brankas" kiri, tombol tambah akun kanan
+        // sejajar judul, di atas kolom pencarian.
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(24), 0, dp(2))
+        }
+        titleRow.addView(TextView(this).apply {
+            text = "Brankas"
+            textSize = 32f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.text)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        titleRow.addView(Button(this).apply {
+            text = "＋  Tambah"
+            textSize = 15f
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = gradient(24)
+            elevation = dp(6).toFloat()
+            stateListAnimator = null
+            contentDescription = "Tambah akun"
+            setPadding(dp(20), 0, dp(20), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)
+            ).apply { leftMargin = dp(12) }
+            setOnClickListener { showAccountForm(null) }
+        })
+        layout.addView(titleRow)
+        layout.addView(body("${accounts.size} akun tersimpan"))
+        val search = input(layout, "Cari akun", searchQuery, icon = "search", clearable = true)
         val emptyLabel = TextView(this).apply {
             textSize = 17f; typeface = Typeface.DEFAULT_BOLD
             setTextColor(palette.text); gravity = Gravity.CENTER
