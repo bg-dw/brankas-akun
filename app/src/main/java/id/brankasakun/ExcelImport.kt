@@ -34,8 +34,12 @@ data class ExcelImportResult(
  */
 object ExcelImport {
 
-    private const val MAX_XLSX_BYTES = 10 * 1024 * 1024
+    /** Batas keras berkas .xlsx yang diterima, byte. */
+    const val MAX_XLSX_BYTES = 10 * 1024 * 1024
     private const val MAX_ROWS = 5000
+    private const val MAX_FIELD_CHARS = 2048
+    private const val MAX_ZIP_ENTRIES = 512
+    private const val MAX_COLUMN = 255
 
     /**
      * Baca akun dari byte file .xlsx format baru.
@@ -55,13 +59,13 @@ object ExcelImport {
         val entries = unzip(bytes)
         val sharedStrings = entries["xl/sharedStrings.xml"]?.let { parseSharedStrings(it) }
             ?: emptyList()
-        val sheetName = entries.keys
-            .filter { it.startsWith("xl/worksheets/sheet") && it.endsWith(".xml") }
-            .sorted()
-            .firstOrNull()
+        val sheetName = firstDeclaredSheet(entries)
+            ?: entries.keys
+                .filter { it.startsWith("xl/worksheets/sheet") && it.endsWith(".xml") }
+                .sorted()
+                .firstOrNull()
             ?: throw IllegalArgumentException("Sheet Excel tidak ditemukan")
         val rows = parseSheet(entries.getValue(sheetName), sharedStrings)
-        require(rows.size <= MAX_ROWS) { "Baris Excel terlalu banyak" }
 
         val headerIndex = rows.indexOfFirst { row -> row.values.any { it.isNotBlank() } }
         if (headerIndex < 0) return ExcelImportResult(emptyList(), 0, 0)
@@ -81,6 +85,13 @@ object ExcelImport {
                 continue
             }
             if (username.isBlank() || password.isBlank()) {
+                skippedEmpty++
+                continue
+            }
+            if (username.length > MAX_FIELD_CHARS ||
+                password.length > MAX_FIELD_CHARS ||
+                webNote.length > MAX_FIELD_CHARS
+            ) {
                 skippedEmpty++
                 continue
             }
@@ -240,10 +251,15 @@ object ExcelImport {
         ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
             var entry = zip.nextEntry
             while (entry != null) {
+                require(entries.size < MAX_ZIP_ENTRIES) { "Isi Excel terlalu banyak" }
                 if (!entry.isDirectory) {
-                    val data = zip.readBytes()
+                    // Per potongan dengan kuota total tersisa: entri zip
+                    // raksasa ditolak di tengah jalan, bukan sesudah
+                    // seluruhnya masuk memori.
+                    val data = readBytesCapped(
+                        zip, MAX_XLSX_BYTES - total, "Isi Excel"
+                    )
                     total += data.size
-                    require(total <= MAX_XLSX_BYTES) { "Isi Excel terlalu besar" }
                     entries[entry.name] = data
                 }
                 entry = zip.nextEntry
@@ -251,6 +267,55 @@ object ExcelImport {
         }
         require(entries.isNotEmpty()) { "File bukan Excel .xlsx" }
         return entries
+    }
+
+    /**
+     * Sheet pertama yang dinyatakan workbook.xml, dipetakan lewat
+     * relasi workbook ke berkas sheet-nya. Urutan deklarasi workbook
+     * yang menentukan, bukan urutan abjad nama berkas sheet.
+     *
+     * @param entries peta entri zip .xlsx.
+     * @return nama entri sheet pertama, null bila workbook/relasi
+     *   tidak ada atau tidak menunjuk sheet yang ada.
+     */
+    private fun firstDeclaredSheet(entries: Map<String, ByteArray>): String? {
+        val workbook = entries["xl/workbook.xml"] ?: return null
+        val rels = entries["xl/_rels/workbook.xml.rels"] ?: return null
+        val targets = mutableMapOf<String, String>()
+        val relNodes = parseXml(rels).getElementsByTagName("Relationship")
+        for (i in 0 until relNodes.length) {
+            val rel = relNodes.item(i) as Element
+            val id = rel.getAttribute("Id")
+            val target = rel.getAttribute("Target")
+            if (id.isNotBlank() && target.isNotBlank()) targets[id] = target
+        }
+        val sheetNodes = parseXml(workbook).getElementsByTagName("sheet")
+        for (i in 0 until sheetNodes.length) {
+            val sheet = sheetNodes.item(i) as Element
+            val relId = sheet.getAttribute("r:id")
+                .ifBlank { sheet.getAttribute("id") }
+            val target = targets[relId] ?: continue
+            val entryName = normalizeSheetTarget(target)
+            if (entryName in entries) return entryName
+        }
+        return null
+    }
+
+    /**
+     * Normalisasi target relasi sheet menjadi nama entri zip.
+     *
+     * @param target target relasi, mis. worksheets/sheet2.xml atau
+     *   /xl/worksheets/sheet2.xml.
+     * @return nama entri zip yang setara.
+     */
+    private fun normalizeSheetTarget(target: String): String {
+        val clean = target.trim().replace('\\', '/')
+        return when {
+            clean.startsWith("/xl/") -> clean.removePrefix("/")
+            clean.startsWith("xl/") -> clean
+            clean.startsWith("/") -> clean.removePrefix("/")
+            else -> "xl/$clean"
+        }
     }
 
     /**
@@ -284,6 +349,8 @@ object ExcelImport {
     private fun parseSheet(xml: ByteArray, sharedStrings: List<String>): List<Map<Int, String>> {
         val doc = parseXml(xml)
         val rowNodes = doc.getElementsByTagName("row")
+        // Batas baris ditegakkan sebelum baris dibangun satu per satu.
+        require(rowNodes.length <= MAX_ROWS) { "Baris Excel terlalu banyak" }
         val rows = mutableListOf<Map<Int, String>>()
         for (i in 0 until rowNodes.length) {
             val cells = (rowNodes.item(i) as Element).getElementsByTagName("c")
@@ -291,7 +358,9 @@ object ExcelImport {
             for (j in 0 until cells.length) {
                 val cell = cells.item(j) as Element
                 val column = columnIndex(cell.getAttribute("r")) ?: j
-                row[column] = cellText(cell, sharedStrings)
+                if (column in 0..MAX_COLUMN) {
+                    row[column] = cellText(cell, sharedStrings)
+                }
             }
             rows += row
         }
@@ -360,12 +429,24 @@ object ExcelImport {
      * @return dokumen DOM hasil parse.
      */
     private fun parseXml(xml: ByteArray): org.w3c.dom.Document {
+        // Gagal tertutup: DOCTYPE ditolak di muka, dan parser yang
+        // tidak bisa melarang DOCTYPE tidak dipakai sama sekali,
+        // supaya entitas eksternal (XXE) tidak pernah terproses.
+        val text = xml.toString(Charsets.UTF_8)
+        require(!text.contains("<!DOCTYPE", ignoreCase = true)) {
+            "File Excel mengandung DOCTYPE yang tidak diizinkan"
+        }
         val factory = DocumentBuilderFactory.newInstance().apply {
             isNamespaceAware = false
-            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            try {
+                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+            } catch (e: Exception) {
+                throw IllegalArgumentException("Parser XML tidak aman untuk file Excel")
+            }
             runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
             runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
             isExpandEntityReferences = false
+            isXIncludeAware = false
         }
         return factory.newDocumentBuilder().parse(ByteArrayInputStream(xml))
     }

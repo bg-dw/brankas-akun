@@ -25,6 +25,8 @@ data class Palette(
     val muted: Int,
     val accent: Int,
     val accent2: Int,
+    /** Warna aksen khusus teks/ikon kecil agar kontrasnya cukup. */
+    val accentText: Int,
     val border: Int,
     val chip: Int,
     val danger: Int,
@@ -39,9 +41,10 @@ data class Palette(
             surface = Color.WHITE,
             surfaceAlt = Color.rgb(234, 241, 255),
             text = Color.rgb(11, 27, 58),
-            muted = Color.rgb(100, 116, 143),
-            accent = Color.rgb(22, 99, 255),
+            muted = Color.rgb(92, 108, 135),
+            accent = Color.rgb(10, 90, 240),
             accent2 = Color.rgb(0, 163, 255),
+            accentText = Color.rgb(10, 90, 240),
             border = Color.rgb(217, 230, 255),
             chip = Color.rgb(227, 237, 255),
             danger = Color.rgb(201, 38, 28),
@@ -57,6 +60,7 @@ data class Palette(
             muted = Color.rgb(169, 188, 216),
             accent = Color.rgb(46, 125, 255),
             accent2 = Color.rgb(56, 189, 248),
+            accentText = Color.rgb(100, 165, 255),
             border = Color.rgb(36, 70, 110),
             chip = Color.rgb(23, 52, 92),
             danger = Color.rgb(255, 138, 128),
@@ -106,14 +110,22 @@ class DecorView(context: Context, private val palette: Palette) : View(context) 
 class LogoView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
+    /** Path pita yang dipakai ulang tiap gambar, tidak dialokasi ulang. */
+    private val ribbonPath = Path()
+
+    /** Gradien tiga pita yang di-cache selama ukuran tidak berubah. */
+    private val ribbonGradients = arrayOfNulls<LinearGradient>(3)
+    private var gradientKey = 0L
+
     init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val s = min(width, height).toFloat()
         val ox = (width - s) / 2f; val oy = (height - s) / 2f
-        fun ribbon(top: Float, bottom: Float, colors: IntArray, xShift: Float) {
-            val p = Path().apply {
+        fun ribbon(index: Int, top: Float, bottom: Float, colors: IntArray, xShift: Float) {
+            val p = ribbonPath.apply {
+                reset()
                 moveTo(ox + s * (0.30f + xShift), oy + s * bottom)
                 cubicTo(
                     ox + s * (0.18f + xShift), oy + s * (bottom - 0.18f),
@@ -132,15 +144,20 @@ class LogoView(context: Context) : View(context) {
                 )
                 close()
             }
-            paint.shader = LinearGradient(
+            val key = (width.toLong() shl 32) or height.toLong()
+            if (key != gradientKey) {
+                gradientKey = key
+                ribbonGradients.fill(null)
+            }
+            paint.shader = ribbonGradients[index] ?: LinearGradient(
                 ox, oy + s * top, ox + s, oy + s * bottom, colors, null, Shader.TileMode.CLAMP
-            )
+            ).also { ribbonGradients[index] = it }
             canvas.drawPath(p, paint)
             paint.shader = null
         }
-        ribbon(0.34f, 0.86f, intArrayOf(Color.rgb(0, 163, 255), Color.rgb(8, 47, 180)), -0.14f)
-        ribbon(0.20f, 0.74f, intArrayOf(Color.rgb(56, 189, 248), Color.rgb(22, 99, 255)), 0.0f)
-        ribbon(0.08f, 0.60f, intArrayOf(Color.WHITE, Color.rgb(147, 197, 253)), 0.14f)
+        ribbon(0, 0.34f, 0.86f, intArrayOf(Color.rgb(0, 163, 255), Color.rgb(8, 47, 180)), -0.14f)
+        ribbon(1, 0.20f, 0.74f, intArrayOf(Color.rgb(56, 189, 248), Color.rgb(22, 99, 255)), 0.0f)
+        ribbon(2, 0.08f, 0.60f, intArrayOf(Color.WHITE, Color.rgb(147, 197, 253)), 0.14f)
     }
 }
 
@@ -157,6 +174,10 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
         this.color = color
     }
 
+    /** Path dan persegi yang dipakai ulang tiap gambar. */
+    private val cachedPath = Path()
+    private val cachedRect = RectF()
+
     init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
 
     override fun onDraw(canvas: Canvas) {
@@ -168,7 +189,8 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
         stroke.strokeWidth = s * 0.085f
         when (kind) {
             "moon" -> {
-                val p = Path().apply {
+                val p = cachedPath.apply {
+                    reset()
                     moveTo(x(0.72f), y(0.14f))
                     cubicTo(x(0.38f), y(0.22f), x(0.20f), y(0.48f), x(0.24f), y(0.68f))
                     cubicTo(x(0.28f), y(0.88f), x(0.52f), y(0.98f), x(0.78f), y(0.86f))
@@ -191,11 +213,11 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
             }
             "user" -> {
                 canvas.drawCircle(x(0.5f), y(0.34f), s * 0.17f, stroke)
-                canvas.drawArc(RectF(x(0.18f), y(0.55f), x(0.82f), y(1.05f)), 180f, 180f, false, stroke)
+                canvas.drawArc(cachedRect.apply { set(x(0.18f), y(0.55f), x(0.82f), y(1.05f)) }, 180f, 180f, false, stroke)
             }
             "lock" -> {
-                canvas.drawArc(RectF(x(0.30f), y(0.10f), x(0.70f), y(0.58f)), 180f, 180f, false, stroke)
-                canvas.drawRoundRect(RectF(x(0.20f), y(0.42f), x(0.80f), y(0.90f)), s * 0.10f, s * 0.10f, stroke)
+                canvas.drawArc(cachedRect.apply { set(x(0.30f), y(0.10f), x(0.70f), y(0.58f)) }, 180f, 180f, false, stroke)
+                canvas.drawRoundRect(cachedRect.apply { set(x(0.20f), y(0.42f), x(0.80f), y(0.90f)) }, s * 0.10f, s * 0.10f, stroke)
                 canvas.drawCircle(x(0.5f), y(0.63f), s * 0.055f, fill)
                 canvas.drawLine(x(0.5f), y(0.66f), x(0.5f), y(0.76f), stroke)
             }
@@ -206,7 +228,8 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
                 canvas.drawLine(x(0.58f), y(0.42f), x(0.68f), y(0.52f), stroke)
             }
             "eye", "eyeOff" -> {
-                val p = Path().apply {
+                val p = cachedPath.apply {
+                    reset()
                     moveTo(x(0.06f), y(0.5f))
                     cubicTo(x(0.28f), y(0.18f), x(0.72f), y(0.18f), x(0.94f), y(0.5f))
                     cubicTo(x(0.72f), y(0.82f), x(0.28f), y(0.82f), x(0.06f), y(0.5f))
@@ -221,8 +244,9 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
                 canvas.drawLine(x(0.63f), y(0.63f), x(0.90f), y(0.90f), stroke)
             }
             "copy" -> {
-                canvas.drawRoundRect(RectF(x(0.32f), y(0.32f), x(0.88f), y(0.88f)), s * 0.10f, s * 0.10f, stroke)
-                val p = Path().apply {
+                canvas.drawRoundRect(cachedRect.apply { set(x(0.32f), y(0.32f), x(0.88f), y(0.88f)) }, s * 0.10f, s * 0.10f, stroke)
+                val p = cachedPath.apply {
+                    reset()
                     moveTo(x(0.68f), y(0.32f)); lineTo(x(0.68f), y(0.20f))
                     cubicTo(x(0.68f), y(0.13f), x(0.62f), y(0.10f), x(0.54f), y(0.10f))
                     lineTo(x(0.24f), y(0.10f))
@@ -241,7 +265,8 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
                 canvas.drawLine(x(0.76f), y(0.24f), x(0.24f), y(0.76f), stroke)
             }
             "edit" -> {
-                val p = Path().apply {
+                val p = cachedPath.apply {
+                    reset()
                     moveTo(x(0.16f), y(0.84f)); lineTo(x(0.20f), y(0.64f))
                     lineTo(x(0.68f), y(0.16f)); lineTo(x(0.84f), y(0.32f))
                     lineTo(x(0.36f), y(0.80f)); close()
@@ -252,38 +277,42 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
                 canvas.drawLine(x(0.16f), y(0.26f), x(0.84f), y(0.26f), stroke)
                 canvas.drawLine(x(0.38f), y(0.26f), x(0.42f), y(0.14f), stroke)
                 canvas.drawLine(x(0.62f), y(0.26f), x(0.58f), y(0.14f), stroke)
-                canvas.drawRoundRect(RectF(x(0.24f), y(0.26f), x(0.76f), y(0.90f)), s * 0.06f, s * 0.06f, stroke)
+                canvas.drawRoundRect(cachedRect.apply { set(x(0.24f), y(0.26f), x(0.76f), y(0.90f)) }, s * 0.06f, s * 0.06f, stroke)
                 canvas.drawLine(x(0.42f), y(0.42f), x(0.42f), y(0.74f), stroke)
                 canvas.drawLine(x(0.58f), y(0.42f), x(0.58f), y(0.74f), stroke)
             }
             "globe" -> {
                 canvas.drawCircle(x(0.5f), y(0.5f), s * 0.38f, stroke)
                 canvas.drawLine(x(0.12f), y(0.5f), x(0.88f), y(0.5f), stroke)
-                canvas.drawArc(RectF(x(0.32f), y(0.12f), x(0.68f), y(0.88f)), 90f, 180f, false, stroke)
-                canvas.drawArc(RectF(x(0.32f), y(0.12f), x(0.68f), y(0.88f)), 270f, 180f, false, stroke)
+                canvas.drawArc(cachedRect.apply { set(x(0.32f), y(0.12f), x(0.68f), y(0.88f)) }, 90f, 180f, false, stroke)
+                canvas.drawArc(cachedRect.apply { set(x(0.32f), y(0.12f), x(0.68f), y(0.88f)) }, 270f, 180f, false, stroke)
             }
             "mail" -> {
-                canvas.drawRoundRect(RectF(x(0.10f), y(0.22f), x(0.90f), y(0.78f)), s * 0.08f, s * 0.08f, stroke)
-                val p = Path().apply {
+                canvas.drawRoundRect(cachedRect.apply { set(x(0.10f), y(0.22f), x(0.90f), y(0.78f)) }, s * 0.08f, s * 0.08f, stroke)
+                val p = cachedPath.apply {
+                    reset()
                     moveTo(x(0.14f), y(0.28f)); lineTo(x(0.5f), y(0.56f)); lineTo(x(0.86f), y(0.28f))
                 }
                 canvas.drawPath(p, stroke)
             }
             "shield" -> {
-                val p = Path().apply {
+                val p = cachedPath.apply {
+                    reset()
                     moveTo(x(0.5f), y(0.08f)); lineTo(x(0.84f), y(0.20f))
                     cubicTo(x(0.84f), y(0.55f), x(0.70f), y(0.80f), x(0.5f), y(0.94f))
                     cubicTo(x(0.30f), y(0.80f), x(0.16f), y(0.55f), x(0.16f), y(0.20f))
                     close()
                 }
                 canvas.drawPath(p, stroke)
-                val c = Path().apply {
+                val c = cachedPath.apply {
+                    reset()
                     moveTo(x(0.36f), y(0.50f)); lineTo(x(0.47f), y(0.62f)); lineTo(x(0.66f), y(0.38f))
                 }
                 canvas.drawPath(c, stroke)
             }
             "tag" -> {
-                val p = Path().apply {
+                val p = cachedPath.apply {
+                    reset()
                     moveTo(x(0.14f), y(0.14f)); lineTo(x(0.52f), y(0.14f))
                     lineTo(x(0.88f), y(0.50f)); lineTo(x(0.50f), y(0.88f))
                     lineTo(x(0.14f), y(0.52f)); close()
@@ -292,7 +321,7 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
                 canvas.drawCircle(x(0.32f), y(0.32f), s * 0.055f, fill)
             }
             "note" -> {
-                canvas.drawRoundRect(RectF(x(0.20f), y(0.10f), x(0.80f), y(0.90f)), s * 0.08f, s * 0.08f, stroke)
+                canvas.drawRoundRect(cachedRect.apply { set(x(0.20f), y(0.10f), x(0.80f), y(0.90f)) }, s * 0.08f, s * 0.08f, stroke)
                 canvas.drawLine(x(0.34f), y(0.34f), x(0.66f), y(0.34f), stroke)
                 canvas.drawLine(x(0.34f), y(0.52f), x(0.66f), y(0.52f), stroke)
                 canvas.drawLine(x(0.34f), y(0.70f), x(0.54f), y(0.70f), stroke)
@@ -301,10 +330,11 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
                 // Archive box: a complete lid, body, and handle remain legible
                 // at the 22dp bottom-navigation size.
                 canvas.drawRoundRect(
-                    RectF(x(0.14f), y(0.18f), x(0.86f), y(0.38f)),
+                    cachedRect.apply { set(x(0.14f), y(0.18f), x(0.86f), y(0.38f)) },
                     s * 0.06f, s * 0.06f, stroke
                 )
-                val body = Path().apply {
+                val body = cachedPath.apply {
+                    reset()
                     moveTo(x(0.21f), y(0.38f))
                     lineTo(x(0.21f), y(0.78f))
                     cubicTo(x(0.21f), y(0.84f), x(0.25f), y(0.88f), x(0.31f), y(0.88f))
@@ -318,7 +348,8 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
             "export", "import" -> {
                 // Shared open tray; only the arrow direction changes, making
                 // export (up/out) and import (down/in) easy to distinguish.
-                val tray = Path().apply {
+                val tray = cachedPath.apply {
+                    reset()
                     moveTo(x(0.16f), y(0.58f))
                     lineTo(x(0.16f), y(0.78f))
                     cubicTo(x(0.16f), y(0.84f), x(0.20f), y(0.88f), x(0.26f), y(0.88f))
@@ -329,7 +360,8 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
                 canvas.drawPath(tray, stroke)
                 if (kind == "export") {
                     canvas.drawLine(x(0.50f), y(0.64f), x(0.50f), y(0.20f), stroke)
-                    val head = Path().apply {
+                    val head = cachedPath.apply {
+                        reset()
                         moveTo(x(0.33f), y(0.37f))
                         lineTo(x(0.50f), y(0.20f))
                         lineTo(x(0.67f), y(0.37f))
@@ -337,7 +369,8 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
                     canvas.drawPath(head, stroke)
                 } else {
                     canvas.drawLine(x(0.50f), y(0.16f), x(0.50f), y(0.60f), stroke)
-                    val head = Path().apply {
+                    val head = cachedPath.apply {
+                        reset()
                         moveTo(x(0.33f), y(0.43f))
                         lineTo(x(0.50f), y(0.60f))
                         lineTo(x(0.67f), y(0.43f))
@@ -364,18 +397,28 @@ class IconView(context: Context, private val kind: String, color: Int) : View(co
                 canvas.drawLine(x(0.5f), y(0.46f), x(0.5f), y(0.72f), stroke)
             }
             "check" -> {
-                val p = Path().apply {
+                val p = cachedPath.apply {
+                    reset()
                     moveTo(x(0.16f), y(0.54f)); lineTo(x(0.42f), y(0.80f)); lineTo(x(0.86f), y(0.22f))
                 }
                 canvas.drawPath(p, stroke)
             }
             "dice" -> {
-                canvas.drawRoundRect(RectF(x(0.14f), y(0.14f), x(0.86f), y(0.86f)), s * 0.16f, s * 0.16f, stroke)
-                listOf(0.34f to 0.34f, 0.66f to 0.34f, 0.5f to 0.5f, 0.34f to 0.66f, 0.66f to 0.66f)
-                    .forEach { (fx, fy) -> canvas.drawCircle(x(fx), y(fy), s * 0.055f, fill) }
+                canvas.drawRoundRect(cachedRect.apply { set(x(0.14f), y(0.14f), x(0.86f), y(0.86f)) }, s * 0.16f, s * 0.16f, stroke)
+                for (fx in DICE_POINTS) {
+                    canvas.drawCircle(x(fx.first), y(fx.second), s * 0.055f, fill)
+                }
             }
             else -> canvas.drawCircle(x(0.5f), y(0.5f), s * 0.30f, stroke)
         }
+    }
+
+    private companion object {
+        /** Titik mata dadu ikon dice. */
+        val DICE_POINTS = arrayOf(
+            0.34f to 0.34f, 0.66f to 0.34f, 0.5f to 0.5f,
+            0.34f to 0.66f, 0.66f to 0.66f
+        )
     }
 }
 

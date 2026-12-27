@@ -15,6 +15,8 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Kebijakan murni penjadwalan backup harian, terpisah dari Android supaya
@@ -87,6 +89,12 @@ class BackupJobService : JobService() {
         private var catchUpRunning = false
 
         /**
+         * Kunci global satu backup: job harian, backup susulan, dan
+         * pemicu manual tidak pernah menulis berkas backup bersamaan.
+         */
+        private val backupRunning = AtomicBoolean(false)
+
+        /**
          * Pastikan backup harian terdaftar tanpa mereset timernya, dan
          * jalankan backup susulan sekarang juga bila belum pernah selesai
          * atau sudah lewat 24 jam. Aman dipanggil setiap unlock.
@@ -138,16 +146,56 @@ class BackupJobService : JobService() {
          * @return true bila backup selesai tersimpan.
          */
         fun performBackup(context: Context, notify: Boolean): Boolean {
+            if (!backupRunning.compareAndSet(false, true)) return false
+            try {
+                return performBackupLocked(context, notify)
+            } finally {
+                backupRunning.set(false)
+            }
+        }
+
+        /**
+         * Isi [performBackup] yang hanya jalan satu per satu berkat
+         * kunci global di pemanggilnya.
+         *
+         * @param context konteks aplikasi.
+         * @param notify true menampilkan notifikasi hasil (jalur job harian).
+         * @return true bila backup selesai tersimpan.
+         */
+        private fun performBackupLocked(context: Context, notify: Boolean): Boolean {
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             return try {
                 val store = VaultStore(context)
-                if (!store.exists()) throw IllegalStateException("Vault belum dibuat")
+                if (!store.exists()) throw IllegalStateException("Brankas belum dibuat")
                 val bytes = readValidVaultBytes(store)
                 store.scheduledBackupFile.parentFile?.mkdirs()
-                val tmp = File(store.backupDir, "backup-terbaru.tmp")
-                tmp.writeBytes(bytes)
-                if (!tmp.renameTo(store.scheduledBackupFile)) {
-                    store.scheduledBackupFile.writeBytes(bytes); tmp.delete()
+                // Nama sementara unik + fsync sebelum rename; rename yang
+                // gagal tidak menimpa backup lama secara langsung, backup
+                // lama tetap utuh dan kegagalan dilaporkan.
+                val tmp = File(
+                    store.backupDir, "backup-terbaru." + UUID.randomUUID() + ".tmp"
+                )
+                try {
+                    java.io.FileOutputStream(tmp).use { out ->
+                        out.write(bytes)
+                        out.flush()
+                        out.fd.sync()
+                    }
+                    if (!tmp.renameTo(store.scheduledBackupFile)) {
+                        throw java.io.IOException("Backup tidak dapat disimpan")
+                    }
+                } finally {
+                    tmp.delete()
+                }
+                VaultStore.syncDirectory(store.backupDir)
+                // Validasi hasil tulis: baca ulang dan pastikan isinya
+                // persis vault sah yang baru ditulis.
+                val written = store.scheduledBackupFile.inputStream().use {
+                    readBytesCapped(it, VaultStore.MAX_VAULT_BYTES, "Berkas backup")
+                }
+                VaultFile.fromJson(org.json.JSONObject(written.toString(Charsets.UTF_8)))
+                if (!written.contentEquals(bytes)) {
+                    throw java.io.IOException("Backup tersimpan tidak utuh")
                 }
                 val now = System.currentTimeMillis()
                 prefs.edit().putLong(KEY_LAST_SUCCESS, now).remove(KEY_LAST_ERROR).apply()
@@ -196,7 +244,7 @@ class BackupJobService : JobService() {
                     if (attempt == 0) Thread.sleep(500)
                 }
             }
-            throw lastError ?: IllegalStateException("Vault tidak dapat dibaca")
+            throw lastError ?: IllegalStateException("Brankas tidak dapat dibaca")
         }
 
         /**

@@ -49,7 +49,7 @@ object VaultCrypto {
 
     fun unwrapKey(kek: ByteArray, encrypted: Encrypted, aad: String): ByteArray {
         val key = decrypt(kek, encrypted.iv, encrypted.ciphertext, aad.toByteArray(Charsets.UTF_8))
-        require(key.size == 32) { "Kunci vault tidak valid" }
+        require(key.size == 32) { "Kunci brankas tidak valid" }
         return key
     }
 
@@ -92,7 +92,7 @@ object VaultCrypto {
         val kek = deriveKey(pin, salt, iterations)
         return try {
             val key = decrypt(kek, encrypted.iv, encrypted.ciphertext, PIN_WRAP_AAD)
-            require(key.size == 32) { "Kunci vault tidak valid" }
+            require(key.size == 32) { "Kunci brankas tidak valid" }
             key
         } finally {
             kek.fill(0)

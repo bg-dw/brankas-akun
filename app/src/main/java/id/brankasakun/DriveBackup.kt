@@ -14,6 +14,7 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 /**
  * Kebijakan murni backup Google Drive, terpisah dari Android/jaringan
@@ -55,7 +56,7 @@ object DriveBackupPolicy {
             lastError != null ->
                 "Drive: menunggu jaringan/login ($lastError); dicoba lagi pada backup berikutnya."
             lastSuccessMs > 0 ->
-                "Drive: backup terakhir ${format.format(Date(lastSuccessMs))} (satu berkas, appDataFolder)."
+                "Drive: backup terakhir ${format.format(Date(lastSuccessMs))} (satu berkas terakhir)."
             else -> "Drive: aktif; menunggu backup berikutnya."
         }
     }
@@ -80,6 +81,10 @@ object DriveBackup {
     private const val SCOPE = "https://www.googleapis.com/auth/drive.appdata"
     private const val FILES_URL = "https://www.googleapis.com/drive/v3/files"
     private const val UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
+    private const val AUTH_TIMEOUT_SECONDS = 30L
+    private const val MAX_BACKUP_BYTES = 5L * 1024 * 1024
+    private const val MAX_RESPONSE_BYTES = 1024L * 1024
+    private const val MAX_ERROR_BYTES = 64L * 1024
 
     /**
      * Apakah backup Drive sudah diaktifkan pengguna.
@@ -129,7 +134,10 @@ object DriveBackup {
         val request = AuthorizationRequest.builder()
             .setRequestedScopes(listOf(Scope(SCOPE)))
             .build()
-        return Tasks.await(Identity.getAuthorizationClient(context).authorize(request))
+        return Tasks.await(
+            Identity.getAuthorizationClient(context).authorize(request),
+            AUTH_TIMEOUT_SECONDS, TimeUnit.SECONDS
+        )
     }
 
     /**
@@ -193,7 +201,7 @@ object DriveBackup {
         val token = accessToken(context)
         val (keepId, _) = DriveBackupPolicy.planSingleFile(listBackupFiles(token))
         val id = keepId ?: throw IOException("Belum ada backup di Google Drive")
-        return requestBytes("$FILES_URL/$id?alt=media", token)
+        return requestBytes("$FILES_URL/$id?alt=media", token, maxBytes = MAX_BACKUP_BYTES)
     }
 
     /**
@@ -207,19 +215,13 @@ object DriveBackup {
             "name = '${DriveBackupPolicy.FILE_NAME}' and trashed = false", "UTF-8"
         )
         val body = request(
-            "$FILES_URL?spaces=appDataFolder&q=$query&fields=files(id,modifiedTime)",
+            "$FILES_URL?spaces=appDataFolder&pageSize=100&q=$query&fields=files(id,modifiedTime)",
             "GET", token, null, null
         )
         val files = JSONObject(body).optJSONArray("files") ?: return emptyList()
-        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
-            timeZone = java.util.TimeZone.getTimeZone("UTC")
-        }
         return (0 until files.length()).map { i ->
             val file = files.getJSONObject(i)
-            val modified = runCatching {
-                format.parse(file.optString("modifiedTime"))?.time ?: 0L
-            }.getOrDefault(0L)
-            file.getString("id") to modified
+            file.getString("id") to parseDriveModifiedTime(file.optString("modifiedTime"))
         }
     }
 
@@ -272,11 +274,13 @@ object DriveBackup {
      * @param method metode HTTP.
      * @param body isi permintaan, null bila tidak ada.
      * @param contentType tipe isi, null bila tidak ada.
+     * @param maxBytes batas byte respons sukses.
      * @return byte respons.
      */
     private fun requestBytes(
         url: String, token: String, method: String = "GET",
-        body: ByteArray? = null, contentType: String? = null
+        body: ByteArray? = null, contentType: String? = null,
+        maxBytes: Long = MAX_RESPONSE_BYTES
     ): ByteArray {
         val connection = URL(url).openConnection() as HttpURLConnection
         try {
@@ -294,7 +298,15 @@ object DriveBackup {
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream
             else connection.errorStream
-            val response = stream?.readBytes() ?: ByteArray(0)
+            // Respons dibaca streaming berbatas: backup Drive maks 5 MB,
+            // respons API lain maks 1 MB, bukan readBytes tanpa batas.
+            val response = stream?.use {
+                readBytesCapped(
+                    it,
+                    if (code in 200..299) maxBytes else MAX_ERROR_BYTES,
+                    "Respons Google Drive"
+                )
+            } ?: ByteArray(0)
             if (code !in 200..299) {
                 throw IOException("Drive HTTP $code: ${response.toString(Charsets.UTF_8).take(200)}")
             }
@@ -313,9 +325,9 @@ object DriveBackup {
     private fun friendlyError(e: Exception): String = when {
         e is DriveConsentNeededException -> "izin Drive belum diberikan"
         e.message?.contains("accessNotConfigured") == true ->
-            "Drive API belum diaktifkan di Google Cloud"
+            "izin Drive belum siap"
         e is IOException && e.message?.startsWith("Drive HTTP") == true ->
-            e.message!!.substringBefore(":").lowercase(Locale("id", "ID"))
+            "Drive belum bisa diakses"
         else -> "tidak ada jaringan/login"
     }
 }

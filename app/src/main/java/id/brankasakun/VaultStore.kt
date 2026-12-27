@@ -36,6 +36,25 @@ data class VaultFile(
     var vaultIv: ByteArray,
     var vaultCiphertext: ByteArray
 ) {
+    /**
+     * Salinan dalam vault untuk dikerjakan thread latar, supaya
+     * penguncian/penyimpanan lain tidak memutasi objek yang sedang dibaca.
+     *
+     * @return salinan vault dengan byte array tersendiri.
+     */
+    fun snapshot(): VaultFile = VaultFile(
+        version = version, email = email, createdAt = createdAt,
+        updatedAt = updatedAt, iterations = iterations,
+        masterSalt = masterSalt.copyOf(),
+        masterWrapped = VaultCrypto.Encrypted(
+            masterWrapped.iv.copyOf(), masterWrapped.ciphertext.copyOf()
+        ),
+        recoveryWrapped = VaultCrypto.Encrypted(
+            recoveryWrapped.iv.copyOf(), recoveryWrapped.ciphertext.copyOf()
+        ),
+        vaultIv = vaultIv.copyOf(), vaultCiphertext = vaultCiphertext.copyOf()
+    )
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("format", "brankas-akun")
         put("version", version)
@@ -87,7 +106,7 @@ data class VaultFile(
                 "Bungkusan recovery key tidak wajar"
             }
             val vaultIv = VaultCrypto.decode(json.getString("vaultIv"))
-            require(vaultIv.size == 12) { "IV vault tidak wajar" }
+            require(vaultIv.size == 12) { "Isi backup tidak wajar" }
             return VaultFile(
                 version = 1,
                 email = email,
@@ -111,8 +130,15 @@ class VaultStore(private val context: Context) {
     val scheduledBackupFile = File(backupDir, "backup-terbaru.brankasbackup")
 
     fun exists(): Boolean = vaultFile.exists()
-    fun readVault(): VaultFile = VaultFile.fromJson(JSONObject(vaultFile.readText()))
-    fun readVaultBytes(): ByteArray = vaultFile.readBytes()
+
+    /** @return vault lokal terbaca dengan batas ukuran streaming. */
+    fun readVault(): VaultFile =
+        VaultFile.fromJson(JSONObject(readVaultBytes().toString(Charsets.UTF_8)))
+
+    /** @return byte vault lokal, ditolak streaming bila melewati batas wajar. */
+    fun readVaultBytes(): ByteArray = vaultFile.inputStream().use {
+        readBytesCapped(it, MAX_VAULT_BYTES, "Berkas brankas")
+    }
     fun writeVault(vault: VaultFile) = writeAtomically(vaultFile, vault.toJson().toString(2).toByteArray())
     fun writeVaultBytes(bytes: ByteArray) {
         // Validate before replacing the active vault.
@@ -152,6 +178,23 @@ class VaultStore(private val context: Context) {
     }
 
     fun hasPin(): Boolean = pinFile.exists()
+
+    /**
+     * Waktu berakhirnya jeda lockout PIN yang sedang berjalan, dibaca
+     * tanpa mencoba PIN, untuk tampilan hitung mundur di layar buka.
+     *
+     * @return epoch ms berakhirnya lockout, atau 0 bila tidak terkunci.
+     */
+    fun pinLockedUntil(): Long {
+        if (!pinFile.exists()) return 0L
+        return runCatching {
+            JSONObject(
+                pinFile.inputStream().use {
+                    readBytesCapped(it, MAX_PIN_FILE_BYTES, "Berkas PIN")
+                }.toString(Charsets.UTF_8)
+            ).optLong("lockedUntil")
+        }.getOrDefault(0L)
+    }
 
     /**
      * Simpan PIN format v2: kunci vault dibungkus kunci turunan PIN lalu
@@ -200,8 +243,34 @@ class VaultStore(private val context: Context) {
      */
     fun unlockWithPin(pin: CharArray): PinResult {
         if (!pinFile.exists()) return PinResult.Missing
-        val json = runCatching { JSONObject(pinFile.readText()) }.getOrNull()
-            ?: run { disablePin(); return PinResult.Missing }
+        val json = runCatching {
+            JSONObject(
+                pinFile.inputStream().use {
+                    readBytesCapped(it, MAX_PIN_FILE_BYTES, "Berkas PIN")
+                }.toString(Charsets.UTF_8)
+            )
+        }.getOrNull() ?: run { disablePin(); return PinResult.Missing }
+        // Parameter di luar rentang wajar berarti berkas rusak/jahat:
+        // PIN dinonaktifkan, pengguna masuk dengan master password.
+        val paramsOk = runCatching {
+            pinParamsValid(
+                version = json.optInt("version"),
+                iterations = json.getInt("iterations"),
+                saltSize = VaultCrypto.decode(json.getString("salt")).size,
+                innerIvSize = if (json.optInt("version") >= 2) {
+                    VaultCrypto.decode(json.getString("innerIv")).size
+                } else 0,
+                wrappedIvSize = VaultCrypto.decode(json.getString("wrappedIv")).size,
+                wrappedKeySize = VaultCrypto.decode(json.getString("wrappedKey")).size,
+                hashSize = if (json.optInt("version") >= 2) 0 else {
+                    VaultCrypto.decode(json.getString("hash")).size
+                }
+            )
+        }.getOrDefault(false)
+        if (!paramsOk) {
+            disablePin()
+            return PinResult.Missing
+        }
         val now = System.currentTimeMillis()
         val lockedUntil = json.optLong("lockedUntil")
         if (lockedUntil > now) return PinResult.Locked(lockedUntil)
@@ -325,18 +394,23 @@ class VaultStore(private val context: Context) {
      */
     private fun writeAtomically(file: File, bytes: ByteArray) {
         file.parentFile?.mkdirs()
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        java.io.FileOutputStream(tmp).use { out ->
-            out.write(bytes)
-            out.flush()
-            out.fd.sync()
-        }
-        if (!tmp.renameTo(file)) {
-            java.io.FileOutputStream(file).use { out ->
+        // Nama sementara unik: dua penulisan bersamaan tidak saling menimpa.
+        val tmp = File(file.parentFile, file.name + "." + UUID.randomUUID() + ".tmp")
+        try {
+            java.io.FileOutputStream(tmp).use { out ->
                 out.write(bytes)
                 out.flush()
                 out.fd.sync()
             }
+            if (!tmp.renameTo(file)) {
+                java.io.FileOutputStream(file).use { out ->
+                    out.write(bytes)
+                    out.flush()
+                    out.fd.sync()
+                }
+            }
+            syncDirectory(file.parentFile)
+        } finally {
             tmp.delete()
         }
     }
@@ -344,5 +418,34 @@ class VaultStore(private val context: Context) {
     companion object {
         private const val KEY_ALIAS = "brankas_akun_pin_wrap_key"
         val VAULT_AAD = "brankas-akun-vault-v1".toByteArray(Charsets.UTF_8)
+
+        /** Batas wajar berkas vault lokal/backup saat dibaca streaming. */
+        const val MAX_VAULT_BYTES = 32L * 1024 * 1024
+
+        /** Batas wajar berkas PIN lokal saat dibaca streaming. */
+        private const val MAX_PIN_FILE_BYTES = 64L * 1024
+
+        /**
+         * Fsync direktori sesudah rename supaya nama berkas baru ikut
+         * bertahan bila listrik mati; kegagalan diabaikan karena isi
+         * berkasnya sendiri sudah di-fsync.
+         *
+         * @param dir direktori yang disinkronkan, boleh null.
+         */
+        fun syncDirectory(dir: File?) {
+            if (dir == null) return
+            runCatching {
+                val fd = android.system.Os.open(
+                    dir.absolutePath, android.system.OsConstants.O_RDONLY, 0
+                )
+                try {
+                    android.system.Os.fsync(fd)
+                } finally {
+                    android.system.Os.close(fd)
+                }
+            }
+        }
     }
+
+    // KEY_ALIAS dan VAULT_AAD tinggal di companion object di atas.
 }

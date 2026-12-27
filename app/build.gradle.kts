@@ -12,9 +12,11 @@ android {
         applicationId = "id.brankasakun"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.2.10"
+        versionCode = 16
+        versionName = "1.2.11"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // Hanya bahasa yang dipakai aplikasi; membuang resource bahasa lain library.
+        resourceConfigurations += listOf("id", "en")
     }
 
     signingConfigs {
@@ -42,6 +44,11 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
         release {
+            // Tanda tangan sama persis dengan debug (keystore persisten yang
+            // sama) supaya APK release menimpa versi terpasang tanpa uninstall
+            // dan sidik jari Firebase tidak berubah.
+            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
